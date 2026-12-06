@@ -29,7 +29,7 @@ interface Appearance {
 
 const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
 const appearanceState = shallowRef<Appearance>({
-  'ui.season': 'autumn', theme: 'system', 'ui.accentChoice': 'season',
+  'ui.season': 'spring', theme: 'system', 'ui.accentChoice': 'season',
   'ui.effects': 'standard', 'ui.fontScale': '1'
 });
 export const appearance = appearanceState;
@@ -63,12 +63,13 @@ function applyAppearance(): void {
 }
 
 function readAppearance(values: Record<string, string>): void {
-  const legacyAccent = values['ui.accent'] ?? localStorage.getItem('ui.accent');
+  const hasExplicitSeason = typeof values['ui.season'] === 'string' && values['ui.season'].length > 0;
+  const legacyAccent = values['ui.accent'] ?? (!hasExplicitSeason ? localStorage.getItem('ui.accent') : null);
   const accent = values['ui.accentChoice'] ?? (legacyAccent === 'zhe' ? 'season' : legacyAccent);
   const mode = values.theme;
   const scale = Number(values['ui.fontScale']) || 1;
   appearanceState.value = {
-    'ui.season': SEASONS.find(choice => choice.id === values['ui.season'])?.id ?? 'autumn',
+    'ui.season': SEASONS.find(choice => choice.id === values['ui.season'])?.id ?? 'spring',
     theme: mode === 'dark' || mode === 'light' ? mode : 'system',
     'ui.effects': values['ui.effects'] === 'lite' ? 'lite' : 'standard',
     'ui.accentChoice': accent && Object.hasOwn(ACCENTS, accent) ? accent as Accent : 'season',

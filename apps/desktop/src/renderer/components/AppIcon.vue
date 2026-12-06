@@ -46,6 +46,7 @@ const ICON_BODY: Record<string, string> = {
   'player-cast': '<path d="M3.4 8.4V6.2a1.8 1.8 0 0 1 1.8-1.8h13.6a1.8 1.8 0 0 1 1.8 1.8v11.6a1.8 1.8 0 0 1-1.8 1.8h-6"/><path d="M3.4 12.6a7.4 7.4 0 0 1 7.4 7.4M3.4 17a3 3 0 0 1 3 3"/><circle class="solid" cx="3.9" cy="20.1" r="1.1"/>',
   'player-record': '<circle cx="12" cy="12" r="8.8"/><circle class="solid" cx="12" cy="12" r="3.2"/>',
   'action-grid': '<rect x="3.2" y="3.2" width="7.4" height="7.4" rx="2"/><rect x="13.4" y="3.2" width="7.4" height="7.4" rx="2"/><rect x="3.2" y="13.4" width="7.4" height="7.4" rx="2"/><rect x="13.4" y="13.4" width="7.4" height="7.4" rx="2"/>',
+  'action-list': '<path d="M4.2 6.8h2.2M10 6.8h9.8M4.2 12h2.2M10 12h9.8M4.2 17.2h2.2M10 17.2h9.8"/>',
   'action-filter': '<path d="M3.6 5.4h16.8l-6.4 7.6v5.6l-4-2.2v-3.4z"/>',
   'action-sparkle': '<path d="M11.4 3.4l1.8 5 5 1.8-5 1.8-1.8 5-1.8-5-5-1.8 5-1.8z"/><path class="solid" d="M18.4 14.6l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9z"/>',
   'action-refresh': '<path d="M20.4 11.6a8.4 8.4 0 1 1-8.4-8.4c2.6 0 4.9 1.2 6.4 3"/><path d="M20.6 3.6v6.2h-6.2"/>',
@@ -82,7 +83,7 @@ const ICON_BODY: Record<string, string> = {
   'state-info': '<circle cx="12" cy="12" r="8.8"/><path d="M12 11.2v5.2"/><circle class="solid" cx="12" cy="7.9" r="1.2"/>'
 };
 
-const body = computed(() => ICON_BODY[props.name] ?? '');
+const body = computed(() => (Object.hasOwn(ICON_BODY, props.name) ? ICON_BODY[props.name] : ''));
 const dimension = computed(() => (typeof props.size === 'number' ? `${props.size}px` : props.size ?? '20px'));
 </script>
 

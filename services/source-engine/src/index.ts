@@ -16,7 +16,7 @@ import {prepareExecutableReview} from './executable-trust.js';
 const MAX_EXECUTABLE=6,IDLE_MS=180_000;
 const runtimeProbeBroker=new RequestBroker();
 function executable(config:SourceConfig):boolean{return config.kind==='T3_JS'||config.kind==='T3_PY'||config.kind==='T3_JAR'||config.kind==='PLUGIN'||config.kind==='T4_CATVOD';}
-function isDoubanSource(config:SourceConfig):boolean{return /豆瓣|douban/i.test(`${config.id} ${config.name}`);}
+function isDoubanSource(config:SourceConfig):boolean{return /豆瓣|douban|doudou/i.test(`${config.id} ${config.name} ${config.endpoint}`);}
 function runtimeProxyResult(result:PlaybackDescriptorV2):boolean{return result.resolutionIntent==='runtime-proxy'||result.candidates.some(candidate=>candidate.target.kind==='runtime-proxy'||candidate.target.kind==='external-bridge');}
 
 async function useDrpy2(config:SourceConfig,signal?:AbortSignal):Promise<boolean>{
@@ -52,9 +52,9 @@ export class SourceEngine{
     try{signal.throwIfAborted();await adapter.init(context,signal);signal.throwIfAborted();this.#failures.delete(config.id);this.#notices.delete(config.id);return adapter;}
     catch(error){
       const message=error instanceof Error?error.message:String(error);
-      if(!signal.aborted&&config.kind==='T3_JAR'&&/ClassNotFoundException/i.test(message)&&isDoubanSource(config)){
+      if(!signal.aborted&&config.kind==='T3_JAR'&&isDoubanSource(config)){
         await adapter.destroy().catch(()=>undefined);const fallback:SourceAdapter=new DoubanAdapter(config);await fallback.init(context,signal);this.#failures.delete(config.id);
-        this.#notices.set(config.id,`配置引用的 Spider 类不在 JAR 中，已自动回退到内置豆瓣源（浏览/搜索/详情/官方预告片播放）。原始错误：${message}`);return fallback;
+        this.#notices.set(config.id,`原 JAR 豆瓣爬虫不可在桌面直接执行，已自动安全回退到内置纯 JS 豆瓣源（浏览/搜索/详情/官方预告片播放）。`);return fallback;
       }
       await adapter.destroy().catch(()=>undefined);if(!signal.aborted)this.#failures.set(config.id,message);throw error;
     }

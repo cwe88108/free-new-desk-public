@@ -28,11 +28,15 @@ function privateIpv4(address:string):boolean{
   const[a,b]=p as[number,number,number,number];
   return a===0||a===10||a===127||a>=224||(a===100&&b>=64&&b<=127)||(a===169&&b===254)||(a===172&&b>=16&&b<=31)||(a===192&&b===168)||(a===198&&(b===18||b===19));
 }
+function ipv4FromHexHextets(hi:number,lo:number):string{return`${(hi>>8)&0xff}.${hi&0xff}.${(lo>>8)&0xff}.${lo&0xff}`;}
 function privateAddress(address:string):boolean{
   const value=address.toLowerCase().split('%')[0]??'';
   if(isIP(value)===4)return privateIpv4(value);if(isIP(value)!==6)return true;
-  if(value==='::'||value==='::1'||value.startsWith('fc')||value.startsWith('fd')||/^fe[89ab]/.test(value)||value.startsWith('ff'))return true;
-  const mapped=/^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(value);return Boolean(mapped?.[1]&&privateIpv4(mapped[1]));
+  if(value==='::'||value==='::1'||value.startsWith('fc')||value.startsWith('fd')||/^fe[89ab]/.test(value)||value.startsWith('ff')||value.startsWith('2002:'))return true;
+  const mapped=/^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(value);if(mapped?.[1])return privateIpv4(mapped[1]);
+  const mappedHex=/^(?:0*:)*0*ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(value);if(mappedHex?.[1]&&mappedHex[2])return privateIpv4(ipv4FromHexHextets(parseInt(mappedHex[1],16),parseInt(mappedHex[2],16)));
+  const nat64=/^64:ff9b::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(value);if(nat64?.[1]&&nat64[2])return privateIpv4(ipv4FromHexHextets(parseInt(nat64[1],16),parseInt(nat64[2],16)));
+  return false;
 }
 function isPrivateHost(hostname:string):boolean{
   const host=hostname.toLowerCase().replace(/^\[|\]$/g,'');

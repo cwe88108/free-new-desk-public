@@ -13,6 +13,8 @@ coverage/
 .env.*
 !.env.example
 native/player-host/build/
+apps/desktop-tauri/target/
+apps/desktop-tauri/gen/
 third_party/mpv/win-x64/*.dll
 third_party/mpv/cache/
 third_party/build-tools/cache/

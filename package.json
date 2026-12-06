@@ -1,6 +1,6 @@
 {
   "name": "free-new-desk-public",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": false,
   "description": "Windows 11 x64 desktop media platform with TVBox/FongMi-compatible source architecture.",
   "type": "module",
@@ -66,6 +66,12 @@
     "appId": "org.free-new-desk.desktop",
     "productName": "Free New Desk",
     "asar": true,
+    "compression": "maximum",
+    "electronLanguages": [
+      "zh-CN",
+      "en-US",
+      "zh-TW"
+    ],
     "toolsets": {
       "nsis": "1.2.1"
     },
@@ -103,7 +109,11 @@
           "build-provenance.json"
         ]
       },
-      "THIRD_PARTY_NOTICES.md"
+      "THIRD_PARTY_NOTICES.md",
+      "!**/*.map",
+      "!**/*.d.ts",
+      "!**/*.d.mts",
+      "!**/*.d.cts"
     ],
     "extraResources": [
       {

@@ -9,7 +9,7 @@ const UA='Free-New-Desk-Public/1.5.2 (+https://github.com/cwe88108/free-new-desk
 const gates=new Map<string,Promise<unknown>>(),lastCall=new Map<string,number>();
 const pending=new Map<string,Promise<unknown>>();
 export function sanitizeMusicMetadata(value:string):string{
-  return value.replace(/\[[^\]]*(?:无损音乐|资源下载|打包资源|https?:|www\.|xmwsyy)[^\]]*\]/gi,'').replace(/(?:https?:\/\/|www\.)\S+|\b[\w.-]+\.(?:com|net|cn|org)\b/gi,'').replace(/更多打包资源下载.*|资源下载.*|\b(?:320k|flac无损)\b/gi,'').trim();
+  return value.replace(/【[^】]*(?:无损音乐|资源下载|打包资源|https?:|www\.|xmwsyy)[^】]*】/gi,'').replace(/\[[^\]]*(?:无损音乐|资源下载|打包资源|https?:|www\.|xmwsyy)[^\]]*\]/gi,'').replace(/(?:https?:\/\/|www\.)\S+|\b[\w.-]+\.(?:com|net|cn|org)\b/gi,'').replace(/更多打包资源下载.*|资源下载.*|\b(?:320k|flac无损)\b/gi,'').trim();
 }
 export function normalizeMusicMatch(value:string):string{return value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu,'');}
 function fieldScore(a:string,b:string,weight:number):number{a=normalizeMusicMatch(a);b=normalizeMusicMatch(b);return !a||!b?0:a===b?weight:a.includes(b)||b.includes(a)?weight*.65:0;}

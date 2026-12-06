@@ -8,14 +8,28 @@
 #include <algorithm>
 #include <fcntl.h>
 #include <io.h>
+struct SecretWiper {
+  std::wstring& value;
+  ~SecretWiper() {
+    if (!value.empty()) SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+  }
+};
+struct ByteWiper {
+  std::string& value;
+  ~ByteWiper() {
+    if (!value.empty()) SecureZeroMemory(value.data(), value.size());
+  }
+};
 static std::wstring readField(){
   std::uint32_t n=0;std::cin.read(reinterpret_cast<char*>(&n),4);
   if(!std::cin||n>16384)throw 1;
-  std::string bytes(n,'\0');std::cin.read(bytes.data(),n);if(!std::cin)throw 1;
+  std::string bytes(n,'\0');
+  ByteWiper wipeBytes{bytes};
+  std::cin.read(bytes.data(),n);if(!std::cin)throw 1;
   int count=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(n),nullptr,0);
   if(n&&count<=0)throw 1;std::wstring value(count,L'\0');
   MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,bytes.data(),static_cast<int>(n),value.data(),count);
-  SecureZeroMemory(bytes.data(),bytes.size());if(value.find(L'\0')!=std::wstring::npos)throw 1;return value;
+  if(value.find(L'\0')!=std::wstring::npos)throw 1;return value;
 }
 static std::string escaped(const std::wstring& value){
   int n=WideCharToMultiByte(CP_UTF8,0,value.data(),static_cast<int>(value.size()),nullptr,0,nullptr,nullptr);
@@ -39,6 +53,8 @@ int main(){
   _setmode(_fileno(stdin),_O_BINARY);
   try{
     auto action=readField(),share=readField(),username=readField(),password=readField();
+    SecretWiper wipePassword{password};
+    SecretWiper wipeUsername{username};
     DWORD code=ERROR_INVALID_PARAMETER;
     if(share.rfind(L"\\\\",0)!=0||share.find(L'\\',2)==std::wstring::npos)throw 1;
     if(action==L"list"){
@@ -52,7 +68,6 @@ int main(){
       NETRESOURCEW resource{};resource.dwType=RESOURCETYPE_DISK;resource.lpRemoteName=share.data();
       code=WNetAddConnection2W(&resource,username.empty()?nullptr:password.c_str(),username.empty()?nullptr:username.c_str(),0);
     }
-    SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
     std::cout<<"{\"errorCode\":"<<code<<"}";return 0;
   }catch(...){std::cout<<"{\"errorCode\":87}";return 1;}
 }

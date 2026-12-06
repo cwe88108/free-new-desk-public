@@ -6,9 +6,21 @@ Free New Desk 是一款面向 **Windows 11 x64** 的 TVBox / FongMi 风格桌面
 
 **软件不内置、不推荐任何第三方影视源。** 首次打开没有影视内容，需要自行添加合法来源；体验本地音乐不需要影视配置。
 
-**当前版本 V1.7.0** · [下载安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.7.0/Free-New-Desk-Setup-1.7.0-x64.exe) · [下载便携版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.7.0/Free-New-Desk-Portable-1.7.0-x64.exe) · [问题反馈](https://github.com/cwe88108/free-new-desk-public/issues)
+**当前版本 V1.8.0（底层架构全面重构 · 轻量高速版）** · [下载安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/Free-New-Desk-Setup-1.8.0-x64.exe) · [校验清单](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/SHA256SUMS-PUBLIC.txt) · [问题反馈](https://github.com/cwe88108/free-new-desk-public/issues)
 
-TVBox/FongMi-style media player for Windows 11 x64, with local, SMB and WebDAV music libraries. No third-party video sources are included; bring your own authorized configuration.
+TVBox/FongMi-style media player for Windows 11 x64, rebuilt in V1.8.0 on a lightweight **Tauri 2 (Rust) + WebView2 + C++ PlayerHost (libmpv)** architecture for faster startup, lower memory usage, and responsive concurrent operations. No third-party video sources are included; bring your own authorized configuration.
+
+## V1.8.0 底层重构与响应速度提升
+
+V1.8.0 对桌面端底层宿主、进程通信与并发调度链路进行了全面重构，在完整保留全部点播、直播、NAS 与本地音乐能力的前提下，显著压缩体积并全面提升交互响应速度：
+
+| 维度 | V1.7.0 传统架构 | V1.8.0 重构架构 | 实际收益 |
+| --- | --- | --- | --- |
+| **桌面宿主层** | Electron（内置独立 Chromium） | **Tauri 2 (Rust) + Windows 11 原生 WebView2** | 安装包体积由 ~143.9 MiB 降至 **57.64 MiB（缩减约 60%）**，冷启动更快、常驻内存更低 |
+| **侧进程通信** | 串行请求阻塞读写 | **Rust 全双工异步多路复用 NDJSON 路由 + 冷启动后台预热** | 消除大配置/高负载下的界面卡顿与「正在读取导入源」假死，来源页与多模块并发读写毫秒级响应 |
+| **播放器同步** | 高频 IPC 轮询 | **独立 C++ `PlayerHost` + 4 KiB SeqLock 共享内存 + 命名管道协同** | 进度采样与歌词时间轴同步零阻塞，切台、切集、拖拽与窗口缩放更跟手 |
+| **海报与图片加载** | 渲染端直连受防盗链/CORS 限制 | **Rust 原生异步 `fnd-image` 代理（L1 内存 + L2 磁盘双层缓存）** | 异步连接池并发拉取、自动处理防盗链 Referer，海报墙滚动流畅、二次访问即时命中 |
+| **聚合搜索与历史** | 串行慢搜、难即时中止 | **点播/直播多源高并发流式搜索 + 真实请求取消 + 历史表无损迁移** | 搜索响应大幅提速，输入变化或切换时即时中断旧任务不拖慢后续操作，播放进度稳定留存 |
 
 ## 先看看界面
 
@@ -27,21 +39,20 @@ TVBox/FongMi-style media player for Windows 11 x64, with local, SMB and WebDAV m
 
 ## 下载与安装
 
-| 你想怎么用 | 下载 V1.7.0 |
+| 你想怎么用 | 下载 V1.8.0 |
 | --- | --- |
-| 正常安装，创建桌面与开始菜单快捷方式 | [Windows x64 安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.7.0/Free-New-Desk-Setup-1.7.0-x64.exe) |
-| 直接运行便携版并保留应用数据 | [Windows x64 便携版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.7.0/Free-New-Desk-Portable-1.7.0-x64.exe) |
-| 核对下载文件 | [SHA256 校验值](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.7.0/SHA256SUMS-PUBLIC.txt) |
-| 查看本次安装包对应的构建输入 | [源码快照](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.7.0/Free-New-Desk-Source-1.7.0-public.zip) |
+| 正常安装，创建桌面与开始菜单快捷方式（Tauri 2 + WebView2 轻量架构，约 57.6 MiB） | [Windows x64 安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/Free-New-Desk-Setup-1.8.0-x64.exe) |
+| 核对下载文件 | [SHA256 校验值](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/SHA256SUMS-PUBLIC.txt) |
+| 查看本次安装包对应的构建输入 | [源码快照](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/Free-New-Desk-Source-1.8.0-public.zip) |
 
 - **系统：** 主要开发与实测环境是 Windows 11 x64；Windows 10 x64 的完整兼容性尚未验证。
-- **运行环境：** 发行包自带 libmpv，无需另装 VLC / FFmpeg；只有使用纯 JVM JAR 来源时才需另备 Java 17+。
-- **签名：** 两个 Windows 程序均未进行发布者代码签名，不具有可信发布者签名。可用上方 SHA256 文件核对下载内容，校验值不等于发布者签名。
+- **运行环境：** 发行包自带 libmpv 与 WebView2 引导组件，无需另装 VLC / FFmpeg；只有使用纯 JVM JAR 来源时才需另备 Java 17+。
+- **签名：** Windows 安装程序未进行发布者代码签名，不具有可信发布者签名。可用上方 SHA256 文件核对下载内容，校验值不等于发布者签名。
 - **升级：** 先退出旧程序并备份本人数据。更多版本见 [全部发行](https://github.com/cwe88108/free-new-desk-public/releases)。
 
 ## 三步开始使用
 
-1. **下载并打开。** 选择安装版或便携版。首次没有影视内容是正常状态。
+1. **下载并安装。** 运行 Windows x64 安装程序并启动。首次没有影视内容是正常状态。
 2. **添加自己的内容，任选一种方式。**
    - **先体验音乐：** 在音乐模块添加本地音乐文件夹；已有网络音乐库也可添加 SMB / WebDAV。
    - **使用点播或直播：** 在「来源」页粘贴自有或已获授权的 TVBox / FongMi 配置 URL、`sites` / `lives` JSON，或选择本地配置文件；直播列表支持 M3U / TXT / JSON。
@@ -83,30 +94,39 @@ TVBox/FongMi-style media player for Windows 11 x64, with local, SMB and WebDAV m
 
 开发者不提供、推荐、背书或担保任何第三方来源，其可用性、内容和使用条件由来源提供者决定。软件按**“原样”**提供，不提供任何明示或暗示担保；兼容性与测试通过情况不构成内容或服务保证。
 
-## V1.7.0 更新内容
+## V1.8.0 完整更新内容
 
-- 新增春山新雨、夏花流火和凛冬初雪三套主题。原有暖色风格保留为秋庭鎏金。四套主题都可选择浅色、深色或跟随系统。
-- 优化首页续播、点播海报、频道列表和播放器队列。窄窗下重排工具栏和内容区，支持放大界面字号与系统高对比度。
-- 精简空闲和暂停时的界面刷新。切换主题时保留播放会话与队列状态，改进菜单和视频画面重叠时的显示。
-- 修复窄窗下音乐来源入口消失的问题。在侧栏内按 Esc 可关闭，并将键盘焦点交回入口。
+### 底层重构与性能响应提升
+- **Tauri 2 (Rust) + WebView2 轻量架构**：以 Rust 原生宿主替代内置 Chromium 壳层，联动精简 Node 侧进程与独立 C++ `PlayerHost` + LGPL `libmpv`，安装包缩减至 **57.64 MiB**，冷启动与窗口响应明显加快。
+- **全双工多路复用通信与启动预热**：Rust 侧进程路由器全面升级为非阻塞并发多路复用，应用启动时后台自动预热运行时，彻底消除大配置导入与并发切换时的读取卡顿。
+- **4 KiB 共享内存采样与异步图片代理**：播放器通过 SeqLock 共享内存提供低开销状态采样；内置 Rust `fnd-image` 异步缓存代理，显著提升海报墙、台标加载速度并解决防盗链裂图。
+- **高并发搜索与即时取消**：重构点播与直播搜索并发调度，支持真实中断过期搜索任务，大幅改善搜索响应速度。
 
-[查看 V1.7.0 发行说明](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.7.0) · [查看历史版本](https://github.com/cwe88108/free-new-desk-public/releases)
+### 功能补齐与问题修复
+- **原生系统体验**：接入 Windows 原生置顶文件/目录/保存对话框（`rfd`）、Windows 系统托盘图标与快捷导航右键菜单、性能指标持久化与诊断 ZIP 导出。
+- **网络音乐与歌词升级**：支持 WebDAV / SMB NAS 网络音乐库与 Windows DPAPI 凭据加密存储；修复本地无损音频打包站广告水印拦截歌词的问题，升级 **LRCLIB + 网易云双源打分同步歌词**，并修复正在播放界面切歌竞态与布局裁剪。
+- **播放与直播增强**：新增两阶段受控点播网页视频流嗅探兜底、直播 10 秒卡顿看门狗自动切线与重连、自然播完互斥连播认领；修复 `<br>` 换行型直播源解析及直播 16:9 预览窗比例缩放溢出问题；修复历史表旧版迁移导致的播放记录未写入问题。
+
+[查看 V1.8.0 发行说明](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.8.0) · [查看历史版本](https://github.com/cwe88108/free-new-desk-public/releases)
 
 ## 开发与构建
 
-需要 Windows x64、Node.js >=24.18.1、JDK 17、CMake 与 Visual Studio C++ Build Tools。使用源码前请先阅读下方许可说明。
+需要 Windows x64、Node.js >=24.18.1、Rust 1.80+（Tauri 2 构建）、JDK 17、CMake 与 Visual Studio C++ Build Tools。使用源码前请先阅读下方许可说明。
 
 ```powershell
 npm ci
 npm run verify
+# 构建 Tauri 2 轻量安装版（Route A）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-tauri-route-a.ps1
+# 或构建传统 Electron 发行版
 npm run package:win
 ```
 
-构建产物位于 `dist/releases`。更多步骤见 [开发说明](docs/README-dev.md)（其中部分版本介绍为历史内容）。发行源码快照对应安装包的构建输入。构建清单与校验文件见 [V1.7.0 Release](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.7.0)。
+构建产物位于 `dist/releases`。更多步骤见 [开发说明](docs/README-dev.md)（其中部分版本介绍为历史内容）。发行源码快照对应安装包的构建输入。构建清单与校验文件见 [V1.8.0 Release](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.8.0)。
 
 ## 第三方与许可
 
-感谢 TVBox / FongMi / 猫影视的接口与配置格式生态，以及 Electron、libmpv、Vue、TypeScript、Vite 等组件与工具。第三方组件、各自许可证及 libmpv 构建来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。致谢不表示推荐或担保任何第三方影视源。
+感谢 TVBox / FongMi / 猫影视的接口与配置格式生态，以及 Tauri、Rust、WebView2、Electron、libmpv、Vue、TypeScript、Vite 等组件与工具。第三方组件、各自许可证及 libmpv 构建来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。致谢不表示推荐或担保任何第三方影视源。
 
 **本项目为源码可见（source-available）项目，并非采用开放源代码许可证的项目。** 根据 [LICENSE](LICENSE)，公开源码不授予一般性的再分发、修改、再许可或商业使用授权；这些用途需要版权所有者的明确许可。第三方组件遵循各自许可证。
 

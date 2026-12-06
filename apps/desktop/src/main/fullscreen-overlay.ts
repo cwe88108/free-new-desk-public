@@ -7,7 +7,7 @@ type OverlayAction='exit'|'pause-toggle'|'seek'|'volume'|'next'|'live-prev'|'liv
 type OverlayState={requestId:string;domain:'vod'|'live'|null;paused:boolean;position:number;duration:number;volume:number;channelId?:string;routeIndex?:number;routeCount?:number};
 const __dirname=path.dirname(fileURLToPath(import.meta.url));
 let overlay:BrowserWindow|undefined;let pollTimer:NodeJS.Timeout|undefined;let registered=false;let lastVisible=false;let lastState='';let polling=false;let closing=false;
-function requireLocalSender(event:IpcMainInvokeEvent):void{const sender=event.senderFrame?.url??'';if(sender.startsWith('file://')||sender.startsWith('data:text/html'))return;throw new Error('Untrusted overlay IPC sender');}
+function requireLocalSender(event:IpcMainInvokeEvent):void{if(overlay&&!overlay.isDestroyed()&&event.sender.id===overlay.webContents.id)return;const sender=event.senderFrame?.url??'';if(!overlay&&sender.startsWith('file://'))return;throw new Error('Untrusted overlay IPC sender');}
 function appWindows():BrowserWindow[]{return BrowserWindow.getAllWindows().filter(window=>!window.isDestroyed()&&window!==overlay);}
 function activeAppWindow():BrowserWindow|undefined{return appWindows().find(window=>window.isFocused())??appWindows().find(window=>window.isVisible())??appWindows()[0];}
 function html():string{return`<!doctype html><html><head><meta charset="utf-8"><style>

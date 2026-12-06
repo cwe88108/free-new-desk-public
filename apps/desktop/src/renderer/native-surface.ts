@@ -10,7 +10,7 @@ let runtimeIdentity='';let runtimeRevision=0;let hostEpoch='';
 const occludingPanels = new Set<string>();
 
 export function setNativeSurfaceOccluded(panel: string, occluded: boolean): void {
-  if (window.desktop.rollback?.nativeOcclusion) return;
+  if (window.desktop?.rollback?.nativeOcclusion) return;
   const wasOccluded = occludingPanels.size > 0;
   if (occluded) occludingPanels.add(panel);
   else occludingPanels.delete(panel);

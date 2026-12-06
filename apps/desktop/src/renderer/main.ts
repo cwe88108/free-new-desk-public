@@ -1,3 +1,4 @@
+import './desktop-bridge';
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
@@ -56,8 +57,14 @@ async function flushSmokeSurfaceTiming():Promise<unknown>{
   return await Promise.race([window.desktop.diagnostics.recordPerformance('surfaceTraceFlush',0).catch(()=>false),new Promise(resolve=>setTimeout(resolve,2000))]);
 }
 
+function tauriTrace(message:string):void{
+  const inv=(window as unknown as {__TAURI_INTERNALS__?:{invoke?:(cmd:string,args?:Record<string,unknown>)=>Promise<unknown>}}).__TAURI_INTERNALS__?.invoke;
+  if(typeof inv==='function')void inv('host_log',{message}).catch(()=>undefined);
+}
+
 function renderFatal(reason:unknown):void{
   const message=reason instanceof Error?reason.message:String(reason);
+  tauriTrace(`FATAL: ${message}`);
   if(window.desktop?.app?.isUiSmoke?.())void flushSmokeSurfaceTiming();
   const smokeDetail=message.replace(/[\r\n:]+/g,' ').slice(0,120);
   document.title=window.desktop?.app?.isUiSmoke?.()?`Free New Desk - Renderer Error ${smokeDetail}`:'Free New Desk - Renderer Error';
@@ -125,18 +132,27 @@ async function runUiSmoke():Promise<void>{
   document.title='Free New Desk - UI Smoke Complete';
 }
 
-window.addEventListener('error',event=>renderFatal(event.error??event.message));
-window.addEventListener('unhandledrejection',event=>renderFatal(event.reason));
+let appMounted=false;
+function handleRuntimeError(reason:unknown):void{
+  if(!appMounted||window.desktop?.app?.isUiSmoke?.()){renderFatal(reason);return;}
+  console.error('[Free New Desk] Unhandled renderer error:',reason);
+}
+window.addEventListener('error',event=>handleRuntimeError(event.error??event.message));
+window.addEventListener('unhandledrejection',event=>handleRuntimeError(event.reason));
 
 async function bootstrap():Promise<void>{
   try{
+    tauriTrace(`bootstrap start desktop=${Boolean(window.desktop)}`);
     const app=createApp(App);
-    app.config.errorHandler=error=>renderFatal(error);
+    app.config.errorHandler=error=>handleRuntimeError(error);
     app.use(createPinia()).use(router);
     await Promise.all([router.isReady(), initializeAppearance()]);
+    tauriTrace('bootstrap ready -> mounting #app');
     app.mount('#app');
+    appMounted=true;
     document.documentElement.classList.add('renderer-ready');
     document.title='Free New Desk - Ready';
+    tauriTrace('bootstrap mounted OK');
     if(window.desktop.app.isUiSmoke())void runUiSmoke().catch(renderFatal);
   }catch(error){renderFatal(error);}
 }

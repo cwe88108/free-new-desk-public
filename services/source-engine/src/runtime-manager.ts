@@ -33,7 +33,7 @@ function abortReason(signal?:AbortSignal):unknown{return signal?.reason??new DOM
 export class RuntimeManager{
   readonly #entries=new Map<string,RuntimeEntry>();
   readonly #initializing=new Map<string,RuntimeInitialization>();
-  readonly #leases=new Map<string,string>();
+  readonly #leases=new Map<string,{key:string;acquiredAt:number}>();
   readonly #desired=new Map<string,string>();
   #epoch=0;#capacityTail=Promise.resolve();#destroyed=false;
   constructor(private readonly options:RuntimeManagerOptions){}
@@ -118,8 +118,11 @@ export class RuntimeManager{
   }
   async withRuntime<T>(config:SourceConfig,signal:AbortSignal|undefined,action:(adapter:SourceAdapter,controls:RuntimeControls)=>Promise<T>):Promise<T>{
     if(signal?.aborted)throw abortReason(signal);
-    const entry=await this.#waitForEntry(config,signal);if(signal?.aborted)throw abortReason(signal);entry.inFlightCount+=1;
-    const controls:RuntimeControls={acquireLease:()=>{const id=randomUUID();entry.playbackLeaseCount+=1;this.#leases.set(id,entry.key);return id;}};
+    const entry=await this.#waitForEntry(config,signal);
+    if(signal?.aborted)throw abortReason(signal);
+    if(entry.retiring||this.#entries.get(entry.key)!==entry)throw new DOMException('Source configuration was retired','AbortError');
+    entry.inFlightCount+=1;
+    const controls:RuntimeControls={acquireLease:()=>{const id=randomUUID();entry.playbackLeaseCount+=1;this.#leases.set(id,{key:entry.key,acquiredAt:Date.now()});return id;}};
     try{return await this.#serialized(entry,signal,()=>action(entry.adapter,controls));}
     finally{
       entry.inFlightCount=Math.max(0,entry.inFlightCount-1);
@@ -128,8 +131,8 @@ export class RuntimeManager{
     }
   }
   async releaseLease(leaseId:string):Promise<boolean>{
-    const key=this.#leases.get(leaseId);if(!key)return false;this.#leases.delete(leaseId);
-    const entry=this.#entries.get(key);if(!entry)return false;
+    const lease=this.#leases.get(leaseId);if(!lease)return false;this.#leases.delete(leaseId);
+    const entry=this.#entries.get(lease.key);if(!entry)return false;
     entry.playbackLeaseCount=Math.max(0,entry.playbackLeaseCount-1);
     if(entry.inFlightCount===0&&entry.playbackLeaseCount===0)entry.lastIdleAt=Date.now();
     await this.#cleanupRetiring(entry);return true;
@@ -147,6 +150,10 @@ export class RuntimeManager{
     }
   }
   async pruneIdle(now=Date.now()):Promise<void>{
+    const maxLeaseMs=2*60*60_000;
+    for(const[leaseId,lease]of [...this.#leases.entries()]){
+      if(now-lease.acquiredAt>=maxLeaseMs)await this.releaseLease(leaseId);
+    }
     for(const entry of [...this.#entries.values()]){
       if(!entry.executable||entry.retiring||entry.inFlightCount>0||entry.playbackLeaseCount>0)continue;
       if(now-entry.lastIdleAt>=this.options.idleMs)await this.#dispose(entry);
@@ -154,7 +161,7 @@ export class RuntimeManager{
   }
   async resetSource(sourceId:string):Promise<void>{
     const pending=[...this.#initializing.entries()].filter(([key])=>key.startsWith(`${sourceId}\u0000`)).map(([,work])=>work);for(const work of pending)work.controller.abort();await Promise.allSettled(pending.map(work=>work.promise));
-    for(const entry of [...this.#entries.values()])if(entry.config.id===sourceId){for(const[id,key]of this.#leases)if(key===entry.key)this.#leases.delete(id);await this.#dispose(entry);}
+    for(const entry of [...this.#entries.values()])if(entry.config.id===sourceId){for(const[id,lease]of this.#leases)if(lease.key===entry.key)this.#leases.delete(id);await this.#dispose(entry);}
   }
   snapshot():RuntimeSnapshot[]{
     return[...this.#entries.values()].map(entry=>({

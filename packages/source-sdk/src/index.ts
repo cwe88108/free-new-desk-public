@@ -48,6 +48,7 @@ function wait(ms:number,signal?:AbortSignal):Promise<void>{
 const browserUserAgent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36';
 const liveCompatibilityUserAgents=['okhttp/3.15','bingcha/1.1 (mianfeifenxiang) ','Goiptv/8.8.8'];
 const CONFIG_MAX_BYTES=8*1024*1024;
+const DEFAULT_MAX_BYTES=16*1024*1024;
 const LIVE_PROBE_BUDGET_MS=2500;
 const LIVE_PROBE_BYTES=64*1024;
 const MAX_REDIRECTS=8;
@@ -115,7 +116,7 @@ export class RequestBroker{
         if(response.status>=500&&attempt+1<attempts){
           await response.body?.cancel();linked.dispose();await wait(150*(attempt+1),request.signal);continue;
         }
-        const maxBytes=request.maxBytes??(request.sourceId==='config-import'?CONFIG_MAX_BYTES:undefined);
+        const maxBytes=request.maxBytes??(request.sourceId==='config-import'?CONFIG_MAX_BYTES:DEFAULT_MAX_BYTES);
         handedOff=true;
         return managedResponse(response,{signal:linked.signal,finalize:linked.dispose,...(maxBytes!==undefined?{maxBytes}:{}),url:fetched.url,redirected:fetched.redirected});
       }catch(error){
@@ -137,6 +138,8 @@ export class RequestBroker{
         response=await this.request({...request,headers:{...(request.headers??{}),'User-Agent':userAgent},retries:0});
         if(response.ok)return decodeText(response);await response.body?.cancel();if(response.status!==401&&response.status!==403)break;
       }
+    }else{
+      await response.body?.cancel();
     }
     throw new Error(`HTTP ${response.status} for source request`);
   }
@@ -154,13 +157,13 @@ export class RequestBroker{
     const playlistHeaders=withoutHeader(request.headers,'Range');
     const playlistRequest:BrokerRequest={...request,...(playlistHeaders?{headers:playlistHeaders}:{})};if(!playlistHeaders)delete playlistRequest.headers;playlistRequest.retries=0;
     let response=await this.request({...playlistRequest,timeoutMs:remaining(),maxBytes:512*1024});
-    if(!response.ok)return{ok:false,status:response.status,latencyMs:Math.round(performance.now()-started),bytes:0};
+    if(!response.ok){await response.body?.cancel();return{ok:false,status:response.status,latencyMs:Math.round(performance.now()-started),bytes:0};}
     let base=response.url||request.url,text=await response.text(),media=firstPlaylistUri(text);
     if(!media)return{ok:true,status:response.status,latencyMs:Math.round(performance.now()-started),bytes:Buffer.byteLength(text)};
     let mediaUrl=resolveUrl(base,media);
     if(/\.m3u8(?:$|[?#])/i.test(mediaUrl)&&remaining()>150){
       response=await this.request({...playlistRequest,url:mediaUrl,timeoutMs:remaining(),maxBytes:512*1024});
-      if(!response.ok)return{ok:false,status:response.status,latencyMs:Math.round(performance.now()-started),bytes:0};
+      if(!response.ok){await response.body?.cancel();return{ok:false,status:response.status,latencyMs:Math.round(performance.now()-started),bytes:0};}
       base=response.url||mediaUrl;text=await response.text();media=firstPlaylistUri(text);
       if(!media)return{ok:true,status:response.status,latencyMs:Math.round(performance.now()-started),bytes:Buffer.byteLength(text)};
       mediaUrl=resolveUrl(base,media);

@@ -98,6 +98,11 @@ bool MpvLoader::initialize(const std::filesystem::path& dllPath,std::string& err
   setOption(handle_,"vo","gpu-next");
   setOption(handle_,"gpu-api","d3d11");
   setOption(handle_,"force-window","immediate");
+  // Prevent mpv from resizing the embedded child HWND to native video dimensions on stream load/reconfig.
+  setOption(handle_,"auto-window-resize","no");
+  setOption(handle_,"keepaspect","yes");
+  setOption(handle_,"keepaspect-window","no");
+  setOption(handle_,"video-unscaled","no");
   // Prewarm must not activate mpv's temporary top-level window before embedding.
   // The surface owner restores it without activation when video becomes visible.
   const int minimizedOption=setOption(handle_,"window-minimized","yes");
@@ -142,10 +147,11 @@ std::int64_t MpvLoader::getIntegerProperty(const char* name){
 MpvCacheUsage MpvLoader::cacheUsage(){
   mpv_node state{};
   MpvCacheUsage usage;
-  if(!handle_||getProperty_(handle_,"demuxer-cache-state",MPV_FORMAT_NODE,&state)<0)return usage;
-  if(state.format==MPV_FORMAT_NODE_MAP&&state.u.list){
+  if(!handle_||!getProperty_||!freeNodeContents_||getProperty_(handle_,"demuxer-cache-state",MPV_FORMAT_NODE,&state)<0)return usage;
+  if(state.format==MPV_FORMAT_NODE_MAP&&state.u.list&&state.u.list->keys&&state.u.list->values){
     const auto& fields=*state.u.list;
     for(int i=0;i<fields.num;++i){
+      if(!fields.keys[i])continue;
       const auto& field=fields.values[i];
       if(field.format!=MPV_FORMAT_INT64)continue;
       if(std::strcmp(fields.keys[i],"fw-bytes")==0)usage.forwardBytes=field.u.int64;
@@ -175,11 +181,23 @@ void MpvLoader::failCurrentLoad(const std::string& message){
 
 bool MpvLoader::startLoad(const std::string& url,const std::string& headerFields,std::string& loadId,std::string& error){
   if(!handle_||!waitEvent_||!commandRet_||!freeNodeContents_){error="libmpv event API is unavailable";return false;}
-  std::lock_guard<std::mutex> lock(loadMutex_);
-  loadId_=std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64())+"-"+std::to_string(++loadGeneration_);loadId=loadId_;
-  loadStatus_="loading";loadError_.clear();loadStarted_=false;activeEntryId_=-1;
-  if(headerFields_!=headerFields){
-    if(!setProperty("http-header-fields",headerFields,error)){loadStatus_="failed";loadError_=error;return false;}
+  std::uint64_t myGeneration=0;
+  bool needHeaderUpdate=false;
+  {
+    std::lock_guard<std::mutex> lock(loadMutex_);
+    myGeneration=++loadGeneration_;
+    loadId_=std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64())+"-"+std::to_string(myGeneration);
+    loadId=loadId_;
+    loadStatus_="loading";loadError_.clear();loadStarted_=false;activeEntryId_=-1;
+    needHeaderUpdate=(headerFields_!=headerFields);
+  }
+  if(needHeaderUpdate){
+    if(!setProperty("http-header-fields",headerFields,error)){
+      std::lock_guard<std::mutex> lock(loadMutex_);
+      if(loadGeneration_==myGeneration){loadStatus_="failed";loadError_=error;}
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(loadMutex_);
     headerFields_=headerFields;
   }
   const auto segment=parse_segment_load(url);
@@ -189,20 +207,24 @@ bool MpvLoader::startLoad(const std::string& url,const std::string& headerFields
   for(const auto& value:values)raw.push_back(value.c_str());
   raw.push_back(nullptr);
   mpv_node result{};
+  // Call synchronous mpv command without holding loadMutex_ to avoid AB-BA deadlocks with eventLoop().
   const int status=commandRet_(handle_,raw.data(),&result);
-  if(status<0){error=errorMessage("mpv loadfile",status);loadStatus_="failed";loadError_=error;return false;}
-  // Capture the command's own entry ID while holding loadMutex_: queued START_FILE
-  // events for a replaced request must never become the owner of this load.
-  if(result.format==MPV_FORMAT_NODE_MAP&&result.u.list){
+  std::int64_t parsedEntryId=-1;
+  if(status>=0&&result.format==MPV_FORMAT_NODE_MAP&&result.u.list){
     const auto& map=*result.u.list;
     for(int i=0;i<map.num;++i){
       if(map.keys&&map.values&&map.keys[i]&&std::string(map.keys[i])=="playlist_entry_id"&&map.values[i].format==MPV_FORMAT_INT64)
-        activeEntryId_=map.values[i].u.int64;
+        parsedEntryId=map.values[i].u.int64;
     }
   }
-  freeNodeContents_(&result);
-  eventEntryId_=-1;
-  if(activeEntryId_<0){error="libmpv loadfile did not return a playlist entry ID";loadStatus_="failed";loadError_=error;return false;}
+  if(status>=0)freeNodeContents_(&result);
+  std::lock_guard<std::mutex> lock(loadMutex_);
+  if(loadGeneration_!=myGeneration){error="Load superseded";return false;}
+  if(status<0){error=errorMessage("mpv loadfile",status);loadStatus_="failed";loadError_=error;return false;}
+  activeEntryId_=parsedEntryId;
+  if(activeEntryId_<0){eventEntryId_=-1;error="libmpv loadfile did not return a playlist entry ID";loadStatus_="failed";loadError_=error;return false;}
+  // If START_FILE for this exact entry already arrived during commandRet_, preserve it; otherwise reset stale entry marker.
+  if(eventEntryId_==activeEntryId_){loadStarted_=true;loadError_.clear();}else{eventEntryId_=-1;}
   return true;
 }
 

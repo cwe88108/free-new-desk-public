@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Free New Desk",
+  "version": "1.8.0",
+  "identifier": "org.free-new-desk.desktop",
+  "build": {
+    "frontendDist": "../desktop/dist/renderer"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Free New Desk",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://tauri.localhost https://tauri.localhost fnd-image: asset: https://asset.localhost; script-src 'self' http://tauri.localhost https://tauri.localhost; img-src 'self' data: blob: fnd-image: http://fnd-image.localhost https://fnd-image.localhost http://127.0.0.1:*; style-src 'self' 'unsafe-inline' http://tauri.localhost https://tauri.localhost; connect-src 'self' http://127.0.0.1:* ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "../../assets/app-icon.ico",
+      "../../assets/app-icon.png"
+    ],
+    "resources": {
+      "../../native/player-host/build/Release/player-host.exe": "native/player-host/player-host.exe",
+      "../../native/player-host/build/Release/smb-helper.exe": "native/player-host/smb-helper.exe",
+      "../../third_party/mpv/win-x64/libmpv-2.dll": "native/player-host/libmpv-2.dll",
+      "../../third_party/mpv/win-x64/SOURCE.txt": "native/player-host/SOURCE.txt",
+      "../../dist/player-public-roots.pem": "native/player-host/player-public-roots.pem",
+      "../../services/jvm-spider-host/dist/jvm-spider-host.jar": "jvm/jvm-spider-host.jar",
+      "../../.packaging/route-a-sidecar": "sidecar"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "displayLanguageSelector": false,
+        "languages": ["SimpChinese", "English"],
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

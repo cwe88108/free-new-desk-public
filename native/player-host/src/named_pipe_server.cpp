@@ -7,7 +7,8 @@
 
 namespace {
 constexpr DWORD ioTimeoutMs=2000;
-constexpr std::size_t maxFrameBytes=64*1024;
+constexpr DWORD idleKeepAliveMs=15000;
+constexpr std::size_t maxFrameBytes=256*1024;
 
 PSECURITY_DESCRIPTOR current_user_security(){
   HANDLE token=nullptr;
@@ -37,7 +38,7 @@ bool finish_io(HANDLE pipe,OVERLAPPED& operation,BOOL started,DWORD& bytes,DWORD
 }
 }
 
-NamedPipeServer::NamedPipeServer(std::wstring pipeName,Handler handler):pipeName_(std::move(pipeName)),handler_(std::move(handler)){}
+NamedPipeServer::NamedPipeServer(std::wstring pipeName,Handler handler,unsigned long expectedParentPid):pipeName_(std::move(pipeName)),handler_(std::move(handler)),expectedParentPid_(expectedParentPid){}
 
 int NamedPipeServer::run(){
   constexpr std::size_t listenerCount=4;
@@ -67,6 +68,7 @@ int NamedPipeServer::run(){
   for(std::size_t i=0;i<listenerCount;++i){
     listeners.emplace_back([this,pipe=pipes[i],event=events[i]](){
       for(;;){
+        ResetEvent(event);
         OVERLAPPED connect{};connect.hEvent=event;
         const BOOL started=ConnectNamedPipe(pipe,&connect);
         const DWORD error=started?ERROR_SUCCESS:GetLastError();
@@ -75,6 +77,14 @@ int NamedPipeServer::run(){
           (error==ERROR_IO_PENDING&&finish_io(pipe,connect,FALSE,bytes,INFINITE));
         if(!connected){DisconnectNamedPipe(pipe);continue;}
 
+        if(expectedParentPid_!=0){
+          ULONG clientPid=0;
+          if(!GetNamedPipeClientProcessId(pipe,&clientPid)||(clientPid!=expectedParentPid_&&clientPid!=GetCurrentProcessId())){
+            DisconnectNamedPipe(pipe);
+            continue;
+          }
+        }
+
         std::string pending;
         std::array<char,4096> buffer{};
         ULONGLONG deadline=GetTickCount64()+ioTimeoutMs;
@@ -82,6 +92,7 @@ int NamedPipeServer::run(){
         while(healthy){
           const ULONGLONG now=GetTickCount64();
           if(now>=deadline)break;
+          ResetEvent(event);
           OVERLAPPED read{};read.hEvent=event;
           if(!finish_io(pipe,read,ReadFile(pipe,buffer.data(),static_cast<DWORD>(buffer.size()),nullptr,&read),
               bytes,static_cast<DWORD>(deadline-now))||bytes==0)break;
@@ -93,11 +104,16 @@ int NamedPipeServer::run(){
             pending.erase(0,pos+1);
             const std::string response=handler_(line)+"\n";
             if(response.size()>maxFrameBytes+1){healthy=false;break;}
+            ResetEvent(event);
             OVERLAPPED write{};write.hEvent=event;
             if(!finish_io(pipe,write,WriteFile(pipe,response.data(),static_cast<DWORD>(response.size()),nullptr,&write),
                 bytes,ioTimeoutMs)||bytes!=response.size()){healthy=false;break;}
-            // Complete frames reset the deadline; drip-fed partial frames cannot occupy a slot forever.
-            deadline=GetTickCount64()+ioTimeoutMs;
+            // Keep-alive idle timeout allows low-latency connection reuse; partial frames remain capped at ioTimeoutMs.
+            deadline=GetTickCount64()+(pending.empty()?idleKeepAliveMs:ioTimeoutMs);
+          }
+          if(!pending.empty()){
+            const ULONGLONG partialLimit=GetTickCount64()+ioTimeoutMs;
+            if(deadline>partialLimit)deadline=partialLimit;
           }
           if(pending.size()>maxFrameBytes)break;
         }

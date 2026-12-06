@@ -48,10 +48,11 @@ export class ImageService{
         await response.body?.cancel();
         return new Response('Image fetch failed',{status:response.status});
       }
-      const type=response.headers.get('content-type')??'application/octet-stream';
-      if(!type.startsWith('image/')){
+      const type=(response.headers.get('content-type')??'application/octet-stream').trim();
+      const lowerType=type.toLowerCase();
+      if(!lowerType.startsWith('image/')||lowerType.startsWith('image/svg')){
         await response.body?.cancel();
-        return new Response('Not an image',{status:415});
+        return new Response('Not a supported raster image',{status:415});
       }
       const declared=Number(response.headers.get('content-length')??0);
       if(declared>IMAGE_MAX_BYTES){

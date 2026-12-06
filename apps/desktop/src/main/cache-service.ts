@@ -37,7 +37,7 @@ export class DiskCache{
   fileCount(){return this.#run(async()=>(this.#entriesByPath??await this.#refreshEntries()).size);}
   stats(){return this.#run(()=>this.#stats());}
   prune(){return this.#run(async()=>{await this.#refreshEntries();await this.#prune();});}
-  constructor(readonly root:string,maxBytes=1024*1024*1024,writer:CacheWriter=defaultWriter,private readonly touch:typeof utimes=utimes){this.#maxBytes=maxBytes;this.#writer=writer;}
+  constructor(readonly root:string,maxBytes=1024*1024*1024,writer:CacheWriter=defaultWriter,private readonly touch:typeof utimes=utimes){this.#maxBytes=Number.isFinite(maxBytes)&&maxBytes>0?maxBytes:1024*1024*1024;this.#writer=writer;}
   init():Promise<void>{
     return this.#run(async()=>{
       await mkdir(this.root,{recursive:true});
@@ -46,7 +46,7 @@ export class DiskCache{
       await this.#prune();
     });
   }
-  setMaxBytes(value:number):void{this.#maxBytes=Math.max(64*1024*1024,Math.min(value,8*1024*1024*1024));void this.prune().catch(()=>{/* A later explicit prune can retry a locked cache file. */});}
+  setMaxBytes(value:number):void{if(!Number.isFinite(value))return;this.#maxBytes=Math.max(64*1024*1024,Math.min(value,8*1024*1024*1024));void this.prune().catch(()=>{/* A later explicit prune can retry a locked cache file. */});}
   #dir(namespace:string):string{return path.join(this.root,namespace.replace(/[^a-z0-9_-]/gi,'_'));}
   #id(key:string):string{return createHash('sha256').update(key).digest('hex');}
   #paths(namespace:string,key:string){const dir=this.#dir(namespace);const id=this.#id(key);return{dir,data:path.join(dir,`${id}.bin`),meta:path.join(dir,`${id}.json`)}}

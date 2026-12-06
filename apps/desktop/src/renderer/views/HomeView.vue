@@ -83,6 +83,29 @@ async function resume(item?:PlaybackHistoryEntry){
   catch(value){actionMessage.value=`无法继续播放：${value instanceof Error?value.message:String(value)}`;toast.error('无法继续播放',actionMessage.value);}finally{resuming.value=false;}
 }
 const resumableFirst=computed(()=>recent.value.find(item=>item.flag!==undefined&&item.episodeId)??recent.value[0]);
+const hardwareDecodeLabel=computed(()=>{
+  const raw=diagnostics.value.hardwareDecode;
+  if(!raw)return '待播放检测';
+  if(typeof raw==='object'){
+    const obj=raw as Record<string,unknown>;
+    const active=obj.active??obj.current??obj.mode??obj.hwdec;
+    if(typeof active==='string'&&active.trim())return active.trim().slice(0,24);
+    if(obj.available===true)return 'GPU 硬解就绪';
+    return '待播放检测';
+  }
+  const text=String(raw).trim();
+  if(!text)return '待播放检测';
+  if(text.startsWith('{')||text.startsWith('[')){
+    try{
+      const parsed=JSON.parse(text) as Record<string,unknown>;
+      const active=parsed.active??parsed.current??parsed.mode??parsed.hwdec;
+      if(typeof active==='string'&&active.trim())return active.trim().slice(0,24);
+      if(parsed.available===true)return 'GPU 硬解就绪';
+    }catch{/* fall through */}
+    return 'GPU 硬解就绪';
+  }
+  return text.length>22?text.slice(0,22)+'…':text;
+});
 async function checkUpdate(){const request=++updateRequest;checkingUpdate.value=true;update.value=null;updateError.value='';try{const result=await window.desktop.update.check();if(!disposed&&request===updateRequest){update.value=result;toast.success(result.available?`发现新版本 ${result.latest}`:'已是最新版本');}}catch(value){if(!disposed&&request===updateRequest){updateError.value=value instanceof Error?value.message:String(value);toast.error('更新检查失败',updateError.value);}}finally{if(!disposed&&request===updateRequest)checkingUpdate.value=false;}}
 onMounted(loadDashboard);
 </script>
@@ -153,7 +176,7 @@ onMounted(loadDashboard);
             <div class="score-ring" :style="{'--score':sourceScore,'--ring-color':sourceScore>=80?'var(--good)':sourceScore>=50?'var(--gold)':'var(--danger)'}"><i><div><b>{{sourceScore}}</b><small>综合分</small></div></i></div>
             <dl>
               <div><dt>需要处理</dt><dd :class="{danger:unhealthySources}">{{unhealthySources}}</dd></div>
-              <div><dt>硬件解码</dt><dd>{{String(diagnostics.hardwareDecode??'待播放检测')}}</dd></div>
+              <div><dt>硬件解码</dt><dd :title="String(diagnostics.hardwareDecode??'待播放检测')">{{hardwareDecodeLabel}}</dd></div>
               <div><dt>缓存文件</dt><dd>{{diagnostics.cacheFiles??0}} 项</dd></div>
               <div><dt>内存</dt><dd>{{diagnostics.memoryGB??'—'}} GB</dd></div>
             </dl>
@@ -187,15 +210,15 @@ onMounted(loadDashboard);
 .sec-head{display:flex;align-items:baseline;justify-content:space-between;margin:0 0 11px}
 .sec-head h2{font-size:calc(18px * var(--font-scale))}
 .home-portal{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,23%);gap:20px;align-items:start}
-.featured-resume{--focus:#fff;isolation:isolate;position:relative;overflow:hidden;min-height:182px;border-radius:12px;background:#211f1e;color:#fff;display:flex;align-items:center;margin-bottom:10px}
-.featured-resume>img{position:absolute;right:0;inset-block:0;width:57%;height:100%;object-fit:cover;object-position:center 35%;z-index:-2}
-.featured-resume::after{position:absolute;inset:0;content:"";background:linear-gradient(90deg,#211f1e 37%,rgba(33,31,30,.8) 68%,transparent);z-index:-1}
-.featured-resume-copy{padding:18px 22px;max-width:68%;min-width:0;overflow-wrap:anywhere}
-.featured-resume h3{font-family:var(--heading-font);font-size:calc(25px * var(--font-scale));line-height:1.4}
+.featured-resume{--focus:#fff;isolation:isolate;position:relative;overflow:hidden;min-height:186px;border-radius:12px;border:1px solid color-mix(in srgb,var(--accent) 24%,var(--line));background:linear-gradient(135deg,#18281d 0%,#233a2a 100%);color:#fff;display:flex;align-items:center;margin-bottom:12px;box-shadow:var(--shadow-md)}
+.featured-resume>img{position:absolute;right:0;inset-block:0;width:58%;height:100%;object-fit:cover;object-position:center 35%;z-index:-2}
+.featured-resume::after{position:absolute;inset:0;content:"";background:linear-gradient(90deg,rgba(20,34,25,.95) 36%,rgba(24,42,30,.76) 66%,rgba(24,42,30,.12));z-index:-1}
+.featured-resume-copy{padding:20px 24px;max-width:66%;min-width:0;overflow-wrap:anywhere}
+.featured-resume h3{font-family:var(--heading-font);font-size:calc(24px * var(--font-scale));font-weight:700;line-height:1.35}
 .greet-sub,.featured-resume h3,.featured-resume p[title]{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
-.featured-resume p{color:#f2ede7;margin:4px 0}
-.featured-resume .secondary-button{margin-top:8px;color:#292620;background:#f5f1e9;border-color:#f5f1e9}
-.featured-resume .secondary-button:hover{background:#fff}
+.featured-resume p{color:rgba(240,247,242,.88);margin:5px 0}
+.featured-resume .secondary-button{margin-top:10px;color:var(--on-accent);background:var(--accent);border-color:transparent;font-weight:600}
+.featured-resume .secondary-button:hover{background:var(--accent-strong)}
 .portal-main{min-width:0;display:flex;flex-direction:column;gap:6px}
 .portal-rail{display:flex;flex-direction:column;gap:12px}
 .resume-row{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}

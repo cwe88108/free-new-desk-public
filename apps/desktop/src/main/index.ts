@@ -97,7 +97,7 @@ function performanceRuntimeSnapshot():Record<string,unknown>{
     uiMetrics:performanceSummary()
   };
 }
-function broadcastPlaybackStage(stage:string,message:string,error?:string):void{mainWindow?.webContents.send('playback:stageChanged',{stage,message,...(error?{error}:{}),at:Date.now()});}
+function broadcastPlaybackStage(stage:string,message:string,error?:string):void{const payload={stage,message,...(error?{error}:{}),at:Date.now()};for(const window of desktopWindows)if(!window.isDestroyed?.())window.webContents.send('playback:stageChanged',payload);}
 async function measureVideoMetadata(started:number):Promise<void>{const requestId=getPlayerRuntimeSession().requestId;for(let attempt=0;attempt<20;attempt++){await new Promise(resolve=>setTimeout(resolve,100));try{const stats=await player.query('stats');if(getPlayerRuntimeSession().requestId!==requestId)return;if(stats.sampleFresh===true&&(stats.width??0)>0&&(stats.height??0)>0){recordPerformanceMetric('videoMetadataReadyMs',performance.now()-started);return;}}catch{return;}}}
 const playbackResolutionCache=new Map<string,{resolved:PlayResult;resolution:PlaybackResolution;playUrl?:string;expiresAt:number}>();
 const liveRouteCache=new Map<string,{routeIndex:number;expiresAt:number}>();
@@ -199,7 +199,7 @@ function titleBarOverlay() {
 }
 
 nativeTheme.on('updated', () => {
-  if (process.platform === 'win32') for (const window of desktopWindows) window.setTitleBarOverlay(titleBarOverlay());
+  if (process.platform === 'win32') for (const window of desktopWindows) if (!window.isDestroyed?.()) window.setTitleBarOverlay(titleBarOverlay());
 });
 
 void app.whenReady().then(() => {
@@ -208,7 +208,9 @@ void app.whenReady().then(() => {
   screen.on('display-metrics-changed', refitWindows);
 });
 
-function notifySourcesChanged():void{mainWindow?.webContents.send('source:changed');}
+function notifySourcesChanged():void{for(const window of desktopWindows)if(!window.isDestroyed?.())window.webContents.send('source:changed');}
+function isSafeSubtitleTarget(value:string):boolean{try{const parsed=new URL(value);return parsed.protocol==='http:'||parsed.protocol==='https:';}catch{return false;}}
+function rememberLiveGroups(sourceId:string,groups:LiveGroup[]):void{if(liveGroupsCache.size>=32&&!liveGroupsCache.has(sourceId)){const oldest=liveGroupsCache.keys().next().value as string|undefined;if(oldest)liveGroupsCache.delete(oldest);}liveGroupsCache.set(sourceId,groups);}
 async function syncSources():Promise<void>{playbackResolutionCache.clear();try{if(data)await sourceEngine.replaceAll(data.listSources());}finally{notifySourcesChanged();}}
 function imageUrl(value:string|undefined,sourceId:string):string|undefined{return value&&images?images.url(value,sourceId):value;}
 function wrapCard(sourceId:string,item:VideoCard):VideoCard{return{...item,...(item.poster?{poster:imageUrl(item.poster,sourceId)}:{})};}
@@ -247,7 +249,7 @@ async function loadLiveGroups(store:DataService,sourceId:string,force=false):Pro
   if(!force){const cached=liveGroupsCache.get(sourceId);if(cached)return cached;}
   const source=store.listLiveSources().find(item=>item.id===sourceId);if(!source)throw new Error('Live source not found');
   const groups:LiveGroup[]=parseLivePlaylist(await readLiveSourceText(store,source,force)).map(group=>({...group,channels:group.channels.map(channel=>{const {logo,...channelWithoutLogo}=channel;const headers={...(source.headers??{}),...(channel.headers??{})};const resolvedLogo=logo?imageUrl(logo,'live:'+sourceId):undefined;return{...channelWithoutLogo,...(Object.keys(headers).length?{headers}:{}),...(resolvedLogo?{logo:resolvedLogo}:{})};})}));
-  liveGroupsCache.set(sourceId,groups);return groups;
+  rememberLiveGroups(sourceId,groups);return groups;
 }
 function compatibilityStage(message:string,auditStage?:string):CompatibilityStage{if(/classnotfound|missing|not found|unsupported|未提供|未授权|停用/i.test(message))return /classnotfound|jar|module|manifest/i.test(message)?'load':'preflight';if(/timeout|timed out|http|network|fetch|连接|响应|403|404|5\d\d/i.test(message))return'network';if(/parse|format|json|xml|normalize|格式|解析|未返回/i.test(message))return'normalize';if(auditStage==='home')return'init';return'invoke';}
 function compatibilityRetryable(stage:CompatibilityStage,message:string):boolean{return stage==='network'||/timeout|403|429|5\d\d|停用|未授权|配置|jar|header|user-agent|referer/i.test(message);}
@@ -311,7 +313,7 @@ async function playResolved(store:DataService,request:{sourceId:string;videoId:s
     if(!result.ok&&shouldRetryPlayerFailure(result.detail)&&/^https?:\/\//i.test(resolution.url)&&resolution.mode==='direct'){playbackResolutionCache.delete(cacheKey);result=await forceFallback(result.detail);}
     if(!result.ok)throw new Error(`[PLAY_MEDIA_OPEN_FAILED] PlayerHost 加载媒体失败：${result.detail??'未知原因'}`);
     assertPlaybackCurrent();if(pendingLeaseId){const leaseId=pendingLeaseId;pendingLeaseId=undefined;const session=getPlayerRuntimeSession();if(!session.requestId){await sourceEngine.releaseLease(leaseId).catch(()=>undefined);throw new Error('[PLAY_V2_LEASE_BIND_FAILED] 播放会话未建立，无法绑定运行时租约');}await sourceRuntimeLeases.adopt(leaseId,intentRequestId);assertPlaybackCurrent();}
-    for(const subtitle of resolved.subtitles??[]){try{await player.command({command:'subtitle-add',value:subtitle.url});}catch{/* optional subtitle failure */}}
+    for(const subtitle of resolved.subtitles??[]){if(!isSafeSubtitleTarget(subtitle.url))continue;try{await player.command({command:'subtitle-add',value:subtitle.url});}catch{/* optional subtitle failure */}}
     let historyEpisodes:Array<{flag:string;id:string;name:string}>|undefined;if(request.episodeListJson)try{const parsed=JSON.parse(request.episodeListJson) as unknown;if(Array.isArray(parsed))historyEpisodes=parsed.filter((item):item is {flag:string;id:string;name:string}=>Boolean(item&&typeof item==='object'&&typeof(item as {flag?:unknown}).flag==='string'&&typeof(item as {id?:unknown}).id==='string'&&typeof(item as {name?:unknown}).name==='string')).slice(0,500);}catch{/* optional snapshot */}
     assertPlaybackCurrent();const historyId=randomUUID();store.addHistory({id:historyId,sourceId:source.id,sourceName:source.name,videoId:request.videoId,videoName:request.videoName,episodeName:request.episodeName,url:resolution.url,playedAt:new Date().toISOString(),flag:request.flag,episodeId:request.episodeId,...(request.poster?{poster:request.poster}:{}),...(historyEpisodes?.length?{episodes:historyEpisodes}:{})});
     bindPlayerRuntimeHistory(intentRequestId,historyId);
@@ -362,7 +364,7 @@ const selfTestChecks:ReadonlyArray<{name:string;run:(store:DataService,log:JsonL
   {name:'缓存目录',run:async()=>{if(!cache)throw new Error('缓存服务未初始化');await cache.put('selftest','probe',Buffer.from('ok'),'text/plain',60_000);const restored=await cache.get('selftest','probe');await cache.clear('selftest');if(!restored||restored.data.toString()!=='ok')throw new Error('缓存写入后无法读回');return '写入/读取/清理正常';}},
   {name:'日志目录',run:async(_store,log)=>{const lines=(await readFile(log.filePath,'utf8').catch(()=>'')).split(/\r?\n/).filter(Boolean).length;return `app.log 可访问 · ${lines} 条记录`;}},
   {name:'播放器内核',run:async()=>{try{const stats=await player.query('stats');return `PlayerHost 可达 · ${stats.paused?'空闲/已暂停':'播放中'}`;}catch(error){throw new Error(`PlayerHost 未连接：${error instanceof Error?error.message:String(error)}`);}}},
-  {name:'网络栈',run:async store=>{const response=await broker.request({sourceId:'selftest-net',url:'https://api.github.com/zen',headers:{'User-Agent':browserUserAgent},timeoutMs:networkTimeoutMs(store,10_000),retries:0});if(!response.ok)throw new Error(`出站 HTTPS 请求失败（HTTP ${response.status}）`);return '出站 HTTPS 请求正常';}}
+  {name:'网络栈',run:async store=>{const response=await broker.request({sourceId:'selftest-net',url:'https://api.github.com/zen',headers:{'User-Agent':browserUserAgent},timeoutMs:networkTimeoutMs(store,10_000),retries:0});await response.body?.cancel();if(!response.ok)throw new Error(`出站 HTTPS 请求失败（HTTP ${response.status}）`);return '出站 HTTPS 请求正常';}}
 ];
 async function runSelfTestItem(store:DataService,log:JsonLogger,index:number):Promise<{name:string;ok:boolean;detail:string}>{
   const check=selfTestChecks[index];
@@ -461,7 +463,7 @@ function registerIpc(store:DataService,log:JsonLogger):void{
   ipcMain.handle('source:aggregateSearch',trusted(async input=>{const keyword=typeof input==='string'?input.trim():'';if(!keyword)throw new Error('Search keyword is required');return aggregateSearch(keyword);}));
   ipcMain.handle('source:cancelAggregateSearch',(event)=>{requireLocalSender(event);aggregateController?.abort(new DOMException('Canceled','AbortError'));aggregateController=undefined;return true;});
 
-  ipcMain.handle('config:importText',trusted(async input=>{if(typeof input!=='string')throw new Error('Configuration text or URL must be a string');const trimmed=input.trim(),isUrl=/^https?:\/\//i.test(trimmed);if(isUrl){const host=new URL(trimmed).hostname.toLowerCase();let allowed:string[]=[];try{const parsed=JSON.parse(store.getSetting('security.allowedConfigHosts')??'[]') as unknown;if(Array.isArray(parsed))allowed=parsed.filter((item):item is string=>typeof item==='string');}catch{/* malformed allowlist is treated as empty */}if(!allowed.includes(host)){const options={type:'warning' as const,buttons:['取消','信任并导入'],defaultId:0,cancelId:0,title:'确认远程配置来源',message:`配置将从 ${host} 下载`,detail:'远程配置可能引用脚本、JAR 或外部播放地址。仅导入你信任的域名。'};const confirmation=mainWindow?await dialog.showMessageBox(mainWindow,options):await dialog.showMessageBox(options);if(confirmation.response!==1)throw new Error('已取消未信任域名的远程配置导入');allowed.push(host);store.setSetting('security.allowedConfigHosts',JSON.stringify([...new Set(allowed)]));}}const importedAt=new Date().toISOString(),importGroupId=randomUUID(),sourceLabel=isUrl?new URL(trimmed).hostname:'TVBox / FongMi 配置';const result=await importConfigInput(store,input,{importGroupId,sourceLabel,importedAt});recordImport(store,{kind:isUrl?'网络配置':'粘贴配置',name:sourceLabel,importedAt,count:result.sources.length+result.liveSources.length,groupId:importGroupId,...(isUrl?{source:trimmed}:{})});return result;}));
+  ipcMain.handle('config:importText',trusted(async input=>{if(typeof input!=='string')throw new Error('Configuration text or URL must be a string');const trimmed=input.trim(),isUrl=/^https?:\/\//i.test(trimmed);if(isUrl){const host=new URL(trimmed).hostname.toLowerCase();let allowed:string[]=[];try{const parsed=JSON.parse(store.getSetting('security.allowedConfigHosts')??'[]') as unknown;if(Array.isArray(parsed))allowed=parsed.filter((item):item is string=>typeof item==='string');}catch{/* malformed allowlist is treated as empty */}if(!allowed.includes(host)){const options={type:'warning' as const,buttons:['取消','信任并导入'],defaultId:0,cancelId:0,title:'确认远程配置来源',message:`配置将从 ${host} 下载`,detail:'远程配置可能引用脚本、JAR 或外部播放地址。仅导入你信任的域名。'};const confirmation=mainWindow?await dialog.showMessageBox(mainWindow,options):await dialog.showMessageBox(options);if(confirmation.response!==1)throw new Error('已取消未信任域名的远程配置导入');allowed.push(host);store.setSetting('security.allowedConfigHosts',JSON.stringify([...new Set(allowed)]));}}const importedAt=new Date().toISOString(),importGroupId=randomUUID(),sourceLabel=isUrl?new URL(trimmed).hostname:'TVBox / FongMi 配置';const result=await importConfigInput(store,input,{importGroupId,sourceLabel,importedAt});const sanitizedSource=isUrl?trimmed.split(';pk;')[0]:undefined;recordImport(store,{kind:isUrl?'网络配置':'粘贴配置',name:sourceLabel,importedAt,count:result.sources.length+result.liveSources.length,groupId:importGroupId,...(sanitizedSource?{source:sanitizedSource}:{})});return result;}));
   ipcMain.handle('config:importFile',async event=>{requireLocalSender(event);const chosen=await dialog.showOpenDialog({title:'导入本地 TVBox / FongMi 配置',properties:['openFile'],filters:[{name:'配置文件',extensions:['json','txt']},{name:'所有文件',extensions:['*']}]});if(chosen.canceled||!chosen.filePaths[0])return{canceled:true};const filePath=chosen.filePaths[0];const bytes=await readImportFile(filePath,8*1024*1024,'配置文件超过 8 MB 限制');const importedAt=new Date().toISOString(),importGroupId=randomUUID(),sourceLabel=path.basename(filePath);const result=await importConfigInput(store,bytes.toString('utf8').replace(/^\uFEFF/,''),{importGroupId,sourceLabel,importedAt});recordImport(store,{kind:'本地配置',name:sourceLabel,source:filePath,importedAt,count:result.sources.length+result.liveSources.length,groupId:importGroupId});return{canceled:false,result,filePath};});
   ipcMain.handle('live:listSources',(event)=>{requireLocalSender(event);return store.listLiveSources().map(source=>({...source,...(source.logo?{logo:imageUrl(source.logo,'live:'+source.id)}:{})}));});
   ipcMain.handle('live:importFile',async event=>{requireLocalSender(event);const chosen=await dialog.showOpenDialog({title:'导入直播播放列表',properties:['openFile'],filters:[{name:'IPTV 播放列表',extensions:['m3u','m3u8','txt','json']},{name:'所有文件',extensions:['*']}]});if(chosen.canceled||!chosen.filePaths[0])return{canceled:true};const filePath=chosen.filePaths[0];const bytes=await readImportFile(filePath,32*1024*1024,'直播播放列表超过 32 MB 限制');const text=bytes.toString('utf8').replace(/^\uFEFF/,'');const groups=parseLivePlaylist(text);const channelCount=groups.reduce((sum,group)=>sum+group.channels.length,0);if(channelCount===0)throw new Error('文件中没有识别到 M3U/TXT/JSON 直播频道');const id=randomUUID(),importedAt=new Date().toISOString(),importGroupId=randomUUID();await mkdir(path.dirname(managedPlaylistPath(id)),{recursive:true});await writeFile(managedPlaylistPath(id),text,'utf8');const source:LiveSourceConfig={id,name:path.basename(filePath),endpoint:'fnd-local://'+id,enabled:true,origin:'local-file',sourceLabel:filePath,importedAt,importGroupId};store.saveLiveSource(source);liveGroupsCache.set(id,groups);notifySourcesChanged();const compatibility=[await checkLiveCompatibility(store,source)];log.info('live','local playlist imported',{sourceId:id,name:source.name,channelCount});recordImport(store,{kind:'本地直播',name:source.name,source:filePath,importedAt,count:channelCount,groupId:importGroupId});return{canceled:false,source,channelCount,compatibility};});
@@ -481,7 +483,7 @@ function registerIpc(store:DataService,log:JsonLogger):void{
   ipcMain.handle('epg:list',trusted(async input=>{const value=(input&&typeof input==='object'?input:{}) as Record<string,unknown>;const liveSourceId=String(value.liveSourceId??'');if(!liveSourceId)throw new Error('liveSourceId is required');let programs=store.listEpg(liveSourceId,typeof value.channelId==='string'?value.channelId:undefined);if(programs.length===0){await loadEpg(store,liveSourceId,false);programs=store.listEpg(liveSourceId,typeof value.channelId==='string'?value.channelId:undefined);}return programs;}));
 
   ipcMain.handle('playback:play',trusted(async input=>playResolved(store,PlaybackEpisodeRequestSchema.parse(input))));
-  ipcMain.handle('playback:control',trusted(async input=>{const command=PlayerCommandSchema.parse(input);if(command.command==='screenshot')throw new Error('Use playback.screenshot so the application selects a safe path');return player.command(command);}));
+  ipcMain.handle('playback:control',trusted(async input=>{const command=PlayerCommandSchema.parse(input);if(command.command==='screenshot')throw new Error('Use playback.screenshot so the application selects a safe path');if(command.command==='subtitle-add'&&!isSafeSubtitleTarget(command.value))throw new Error('Subtitle target must be an HTTP(S) URL');return player.command(command);}));
   ipcMain.handle('playback:query',trusted(async input=>{
     if(input!=='stats'&&input!=='tracks'&&input!=='load-status')throw new Error('Invalid player query');
     const query=input as PlayerQuery;
@@ -507,21 +509,24 @@ function registerIpc(store:DataService,log:JsonLogger):void{
   ipcMain.handle('favorites:vodMutate',trusted(input=>store.mutateVodFavorites(input)));
   ipcMain.handle('favorites:import',trusted(input=>store.importFavorites(input)));
   ipcMain.handle('favorites:vodRecovery',event=>{requireLocalSender(event);return store.vodFavoriteRecovery();});
-  ipcMain.handle('settings:list',(event)=>{requireLocalSender(event);return Object.fromEntries(Object.entries(publicUpdateSettings(store)).filter(([key])=>key!==VOD_FAVORITES_KEY&&key!==VOD_FAVORITES_RECOVERY_KEY&&key!==PLAYLIST_CLEANUP_KEY));});
+  ipcMain.handle('settings:list',(event)=>{requireLocalSender(event);return Object.fromEntries(Object.entries(publicUpdateSettings(store)).filter(([key])=>key!==VOD_FAVORITES_KEY&&key!==VOD_FAVORITES_RECOVERY_KEY&&key!==PLAYLIST_CLEANUP_KEY&&!key.startsWith('music.credential.')));});
   ipcMain.handle('settings:set', trusted(input => {
     if (!input || typeof input !== 'object') throw new Error('Invalid setting');
     const { key, value } = input as Record<string, unknown>;
     if (typeof key !== 'string' || typeof value !== 'string') throw new Error('Setting must be string');
-    if ([GITHUB_UPDATE_CREDENTIAL_KEY,VOD_FAVORITES_KEY,VOD_FAVORITES_RECOVERY_KEY,PLAYLIST_CLEANUP_KEY].includes(key)) throw new Error('授权或收藏必须通过专用入口验证和保存');
+    if ([GITHUB_UPDATE_CREDENTIAL_KEY,VOD_FAVORITES_KEY,VOD_FAVORITES_RECOVERY_KEY,PLAYLIST_CLEANUP_KEY].includes(key)||key==='security.allowedConfigHosts'||key.startsWith('music.credential.')) throw new Error('授权、安全白名单或收藏必须通过专用入口验证和保存');
     store.setSetting(key, value);
     if (key === 'theme' && (value === 'system' || value === 'light' || value === 'dark')) nativeTheme.themeSource = value;
-    if (key === 'cache.maxBytes' && cache) cache.setMaxBytes(Number(value));
+    if (key === 'cache.maxBytes' && cache) {
+      const parsedMax = Number(value);
+      if (Number.isFinite(parsedMax)) cache.setMaxBytes(parsedMax);
+    }
     if (appearanceKeys.some(item => item === key)) {
       const appearance = Object.fromEntries(appearanceKeys.flatMap(item => {
         const stored = store.getSetting(item);
         return stored === undefined ? [] : [[item, stored]];
       }));
-      for (const window of desktopWindows) window.webContents.send('settings:appearanceChanged', appearance);
+      for (const window of desktopWindows) if (!window.isDestroyed?.()) window.webContents.send('settings:appearanceChanged', appearance);
     }
     return true;
   }));

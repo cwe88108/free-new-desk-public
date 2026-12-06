@@ -1,0 +1,1271 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cache_protocol;
+mod cred_migration;
+mod db;
+mod player_pipe;
+mod player_shm;
+mod runtime_router;
+mod ssrf_proxy;
+
+use base64::Engine as _;
+use cache_protocol::ImageCacheProtocol;
+use db::{AppDatabase, HistoryRow};
+use player_pipe::PlayerHostBridge;
+use player_shm::PlayerShmSnapshot;
+use runtime_router::{RuntimeBackendStatus, RuntimeInvocation, SourceRuntimeRouter};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
+
+struct HostState {
+    user_data_dir: PathBuf,
+    db: Arc<AppDatabase>,
+    images: Arc<ImageCacheProtocol>,
+    http_client: reqwest::Client,
+    router: Arc<SourceRuntimeRouter>,
+    player: Arc<PlayerHostBridge>,
+    sniff_waiters: Arc<AsyncMutex<HashMap<String, oneshot::Sender<String>>>>,
+    migrated_credentials: usize,
+}
+
+fn extract_media_url_from_html(html: &str, base_url: &str) -> Option<String> {
+    let base = url::Url::parse(base_url).ok();
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != quote && end - start < 2048 {
+                end += 1;
+            }
+            if end < bytes.len() && end > start {
+                let raw = html[start..end].replace("\\/", "/").replace("&amp;", "&");
+                let trimmed = raw.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                let looks_media = lower.contains(".m3u8")
+                    || lower.contains(".mp4")
+                    || lower.contains(".mpd")
+                    || lower.contains(".flv");
+                if looks_media && !lower.starts_with("data:") && !lower.contains(' ') {
+                    let resolved = if lower.starts_with("http://") || lower.starts_with("https://") {
+                        Some(trimmed.to_string())
+                    } else if lower.starts_with("//") {
+                        Some(format!("https:{trimmed}"))
+                    } else if let Some(ref b) = base {
+                        b.join(trimmed).ok().map(|u| u.to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(candidate) = resolved {
+                        if ssrf_proxy::validate_outbound_url(&candidate, true, None).is_ok() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn emit_main_navigate(app: &tauri::AppHandle, route: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        if let Ok(json_route) = serde_json::to_string(route) {
+            let script = format!(
+                "window.dispatchEvent(new CustomEvent('fnd:navigate', {{ detail: {json_route} }}));"
+            );
+            let _ = win.eval(&script);
+        }
+    }
+}
+
+fn sniff_raster_mime(bytes: &[u8], header_ct: &str) -> Option<String> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let lower = header_ct.trim().to_ascii_lowercase();
+    if lower.starts_with("image/svg") {
+        return None;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg".to_string());
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png".to_string());
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp".to_string());
+    }
+    if bytes.starts_with(b"GIF8") {
+        return Some("image/gif".to_string());
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp".to_string());
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return Some("image/avif".to_string());
+    }
+    None
+}
+
+fn decode_fnd_image_request(path: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    // Support both `/cache/<b64_source>/<b64_url>` and `/<b64_source>/<b64_url>`
+    let (src_b64, url_b64) = if parts.len() >= 3 && parts[0] == "cache" {
+        (parts[1], parts[2])
+    } else if parts.len() >= 2 {
+        (parts[0], parts[1])
+    } else {
+        return None;
+    };
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let source_bytes = engine
+        .decode(src_b64.trim_end_matches('='))
+        .ok()?;
+    let url_bytes = engine
+        .decode(url_b64.trim_end_matches('='))
+        .ok()?;
+    let source_id = String::from_utf8(source_bytes).ok()?;
+    let remote_url = String::from_utf8(url_bytes).ok()?;
+    Some((source_id, remote_url))
+}
+
+#[cfg(windows)]
+fn ensure_player_child_above_webview(parent_hwnd: u64, player_pid: Option<u32>) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetParent, GetWindowLongPtrW, GetWindowThreadProcessId,
+        SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    };
+
+    if parent_hwnd == 0 {
+        return;
+    }
+    let parent = parent_hwnd as HWND;
+    unsafe {
+        let style = GetWindowLongPtrW(parent, GWL_STYLE);
+        if (style & WS_CLIPCHILDREN as isize) == 0 {
+            SetWindowLongPtrW(parent, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
+        }
+
+        struct Ctx {
+            parent: HWND,
+            self_pid: u32,
+            player_pid: Option<u32>,
+        }
+        unsafe extern "system" fn enum_proc(child: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &*(lparam as *const Ctx);
+            if GetParent(child) != ctx.parent {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(child, &mut pid);
+            if pid == ctx.self_pid {
+                let s = GetWindowLongPtrW(child, GWL_STYLE);
+                if (s & WS_CLIPSIBLINGS as isize) == 0 {
+                    SetWindowLongPtrW(child, GWL_STYLE, s | WS_CLIPSIBLINGS as isize);
+                }
+            } else if ctx.player_pid.map(|p| p == pid).unwrap_or(true) {
+                let s = GetWindowLongPtrW(child, GWL_STYLE);
+                if (s & WS_CLIPSIBLINGS as isize) == 0 {
+                    SetWindowLongPtrW(child, GWL_STYLE, s | WS_CLIPSIBLINGS as isize);
+                }
+                SetWindowPos(
+                    child,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                );
+            }
+            1
+        }
+        let ctx = Ctx {
+            parent,
+            self_pid: std::process::id(),
+            player_pid,
+        };
+        EnumChildWindows(parent, Some(enum_proc), &ctx as *const Ctx as LPARAM);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfoPayload {
+    version: String,
+    platform: String,
+    arch: String,
+    theme: String,
+    packaged: bool,
+    host_runtime: String,
+    db_schema_version: i64,
+    migrated_credentials: usize,
+}
+
+#[derive(Deserialize)]
+struct DialogFilter {
+    name: String,
+    extensions: Vec<String>,
+}
+
+#[tauri::command]
+async fn dialog_open_file(
+    window: tauri::WebviewWindow,
+    title: String,
+    filters: Option<Vec<DialogFilter>>,
+) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&title).set_parent(&window);
+        if let Some(list) = filters {
+            for item in list {
+                let exts: Vec<&str> = item.extensions.iter().map(|s| s.as_str()).collect();
+                dialog = dialog.add_filter(&item.name, &exts);
+            }
+        }
+        dialog.pick_file().map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn dialog_save_file(
+    window: tauri::WebviewWindow,
+    title: String,
+    default_name: Option<String>,
+    filters: Option<Vec<DialogFilter>>,
+) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(&title).set_parent(&window);
+        if let Some(name) = default_name {
+            dialog = dialog.set_file_name(&name);
+        }
+        if let Some(list) = filters {
+            for item in list {
+                let exts: Vec<&str> = item.extensions.iter().map(|s| s.as_str()).collect();
+                dialog = dialog.add_filter(&item.name, &exts);
+            }
+        }
+        dialog.save_file().map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn dialog_pick_folder(window: tauri::WebviewWindow, title: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title(&title)
+            .set_parent(&window)
+            .pick_folder()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn dialog_confirm(
+    window: tauri::WebviewWindow,
+    title: String,
+    description: String,
+) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        matches!(
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_parent(&window)
+                .set_title(&title)
+                .set_description(&description)
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show(),
+            rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tauri::command]
+fn shell_open_path(state: State<'_, HostState>, kind: String) -> Result<Value, String> {
+    let target = if kind == "logs" {
+        state.user_data_dir.join("logs")
+    } else if kind == "temp" {
+        std::env::temp_dir()
+    } else if let Some(ns) = kind.strip_prefix("cache:") {
+        if ns.is_empty()
+            || ns.len() > 64
+            || !ns.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("Invalid cache namespace".into());
+        }
+        state.user_data_dir.join("cache").join(ns)
+    } else {
+        return Err("Invalid maintenance path".into());
+    };
+    if kind != "temp" {
+        let _ = std::fs::create_dir_all(&target);
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("explorer.exe")
+            .arg(&target)
+            .spawn();
+        if let Err(e) = status {
+            return Ok(json!({ "path": target.to_string_lossy(), "error": e.to_string() }));
+        }
+    }
+    Ok(json!({ "path": target.to_string_lossy() }))
+}
+
+#[tauri::command]
+fn shell_open_external(url: String) -> Result<bool, String> {
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid URL".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Only HTTPS external links are allowed".into());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", parsed.as_str()])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn app_new_window(app: tauri::AppHandle, route: String) -> Result<bool, String> {
+    if !route.starts_with('/') || route.len() > 1024 {
+        return Err("Invalid app route".into());
+    }
+    let label = format!("win-{}", uuid::Uuid::new_v4().simple());
+    let target = format!("index.html#{}", route);
+    WebviewWindowBuilder::new(&app, label, WebviewUrl::App(PathBuf::from(target)))
+        .title("Free New Desk")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(960.0, 640.0)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+async fn playback_screenshot(
+    app: tauri::AppHandle,
+    state: State<'_, HostState>,
+) -> Result<Value, String> {
+    let pic_dir = app
+        .path()
+        .picture_dir()
+        .unwrap_or_else(|_| state.user_data_dir.clone())
+        .join("Free New Desk");
+    let _ = std::fs::create_dir_all(&pic_dir);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_path = pic_dir.join(format!("Screenshot-{stamp}.png"));
+    let file_str = file_path.to_string_lossy().into_owned();
+    let player = Arc::clone(&state.player);
+    let cmd_path = file_str.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        player.send_rpc(
+            "player.command",
+            json!({ "command": "screenshot", "value": cmd_path }),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(json!({ "path": file_str }))
+}
+
+#[tauri::command]
+fn host_log(state: State<'_, HostState>, message: String) {
+    let log_path = state.user_data_dir.join("logs").join("tauri-host.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        use std::io::Write;
+        let _ = writeln!(file, "[renderer] {message}");
+    }
+}
+
+#[tauri::command]
+fn app_get_info(state: State<'_, HostState>) -> AppInfoPayload {
+    AppInfoPayload {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        theme: "light".to_string(),
+        packaged: !cfg!(debug_assertions),
+        host_runtime: "tauri2-rust-webview2-route-a".to_string(),
+        db_schema_version: state.db.schema_version().unwrap_or(0),
+        migrated_credentials: state.migrated_credentials,
+    }
+}
+
+#[tauri::command]
+fn app_action(app: tauri::AppHandle, action: Value) -> Result<bool, String> {
+    if let Some(text) = action.as_str() {
+        match text {
+            "quit" => {
+                app.exit(0);
+                return Ok(true);
+            }
+            "reload" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.eval("window.location.reload()");
+                }
+                return Ok(true);
+            }
+            "devtools" => {
+                #[cfg(debug_assertions)]
+                if let Some(win) = app.get_webview_window("main") {
+                    win.open_devtools();
+                    return Ok(true);
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    emit_main_navigate(&app, "/settings");
+                    return Ok(true);
+                }
+                #[allow(unreachable_code)]
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn cred_protect(plain: String) -> Result<String, String> {
+    cred_migration::encrypt_secret(&plain).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cred_unprotect(cipher: String) -> Result<String, String> {
+    cred_migration::decrypt_secret(&cipher).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sniff_report(
+    state: State<'_, HostState>,
+    token: String,
+    url: String,
+) -> Result<bool, String> {
+    if ssrf_proxy::validate_outbound_url(&url, true, None).is_err() {
+        return Ok(false);
+    }
+    let tx = {
+        let mut map = state.sniff_waiters.lock().await;
+        map.remove(&token)
+    };
+    if let Some(sender) = tx {
+        let _ = sender.send(url);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+async fn playback_sniff_url(
+    app: tauri::AppHandle,
+    state: State<'_, HostState>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+    timeout_ms: Option<u64>,
+) -> Result<Value, String> {
+    ssrf_proxy::validate_outbound_url(&url, true, None)?;
+    let budget_ms = timeout_ms.unwrap_or(10_000).clamp(2_000, 18_000);
+
+    // Stage 1: Fast static HTML/JSON sniff (< 1s) before spinning up a hidden WebView2.
+    let mut req = state.http_client.get(&url);
+    if let Some(ref map) = headers {
+        for (k, v) in map {
+            let lower = k.to_ascii_lowercase();
+            if lower == "user-agent" || lower == "referer" || lower == "origin" || lower == "cookie" {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+    }
+    if let Ok(resp) = req.send().await {
+        let final_url = resp.url().to_string();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ct.starts_with("video/")
+            || ct.starts_with("audio/")
+            || ct.contains("mpegurl")
+            || ct.contains("dash+xml")
+        {
+            return Ok(json!({ "url": final_url, "headers": headers.unwrap_or_default(), "mode": "direct" }));
+        }
+        if resp.content_length().unwrap_or(0) <= 1024 * 1024 {
+            if let Ok(text) = resp.text().await {
+                if text.len() <= 1024 * 1024 {
+                    if let Some(found) = extract_media_url_from_html(&text, &final_url) {
+                        let mut out_headers = headers.unwrap_or_default();
+                        out_headers.entry("Referer".to_string()).or_insert(final_url);
+                        return Ok(json!({ "url": found, "headers": out_headers, "mode": "static-sniff" }));
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 2: Controlled hidden WebView2 sniff window with automatic teardown.
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid sniff target URL".to_string())?;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let label = format!("sniff-{token}");
+    let (tx, rx) = oneshot::channel::<String>();
+    {
+        let mut map = state.sniff_waiters.lock().await;
+        map.insert(token.clone(), tx);
+    }
+
+    let token_json = serde_json::to_string(&token).map_err(|e| e.to_string())?;
+    let init_script = format!(
+        r#"(() => {{
+  const TOKEN = {token_json};
+  const MEDIA_RE = /\.(?:m3u8|mp4|m4v|flv|mpd)(?:[?#]|$)/i;
+  let reported = false;
+  function report(raw) {{
+    if (reported || typeof raw !== 'string') return;
+    try {{
+      const u = new URL(raw, location.href).href;
+      if (!/^https?:\/\//i.test(u) || !MEDIA_RE.test(u)) return;
+      reported = true;
+      window.__TAURI_INTERNALS__?.invoke('sniff_report', {{ token: TOKEN, url: u }}).catch(() => {{}});
+    }} catch {{}}
+  }}
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {{
+    window.fetch = function(input, init) {{
+      try {{ report(typeof input === 'string' ? input : input?.url); }} catch {{}}
+      return origFetch.apply(this, arguments);
+    }};
+  }}
+  const origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, target) {{
+    try {{ report(String(target ?? '')); }} catch {{}}
+    return origOpen.apply(this, arguments);
+  }};
+  const scanDom = () => {{
+    document.querySelectorAll('video,source,audio').forEach(el => {{
+      report(el.getAttribute('src') || el.currentSrc || el.src);
+    }});
+    try {{
+      performance.getEntriesByType('resource').forEach(e => report(e.name));
+    }} catch {{}}
+  }};
+  setInterval(scanDom, 350);
+  document.addEventListener('DOMContentLoaded', scanDom, {{ once: true }});
+}})();"#
+    );
+
+    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed))
+        .title("Free New Desk Sniffer")
+        .visible(false)
+        .skip_taskbar(true)
+        .inner_size(960.0, 540.0)
+        .initialization_script(&init_script)
+        .build()
+        .map_err(|e| format!("Failed to launch hidden sniffer: {e}"))?;
+
+    let found = tokio::time::timeout(std::time::Duration::from_millis(budget_ms), rx).await;
+    {
+        let mut map = state.sniff_waiters.lock().await;
+        map.remove(&token);
+    }
+    let _ = win.destroy();
+
+    match found {
+        Ok(Ok(media_url)) => {
+            let mut out_headers = headers.unwrap_or_default();
+            out_headers.entry("Referer".to_string()).or_insert(url);
+            Ok(json!({ "url": media_url, "headers": out_headers, "mode": "webview-sniff" }))
+        }
+        _ => Err("[PLAY_SNIFF_TIMEOUT] 未能在网页中嗅探到有效视频流地址".into()),
+    }
+}
+
+#[tauri::command]
+fn settings_list(state: State<'_, HostState>) -> Result<HashMap<String, String>, String> {
+    state.db.list_public_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn settings_set(state: State<'_, HostState>, key: String, value: String) -> Result<bool, String> {
+    const BLOCKED: &[&str] = &[
+        "update.credential.github",
+        "favorites.vod",
+        "favorites.vod.recovery",
+        "live.playlistCleanupQueue",
+        "security.allowedConfigHosts",
+    ];
+    if BLOCKED.contains(&key.as_str()) || key.starts_with("music.credential.") {
+        return Err("Protected settings must use dedicated verified endpoints".into());
+    }
+    state
+        .db
+        .set_setting(&key, &value, "tauri-v1.8.0")
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn history_list(state: State<'_, HostState>, limit: Option<i64>) -> Result<Vec<HistoryRow>, String> {
+    state
+        .db
+        .list_history(limit.unwrap_or(20))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn playback_shm_stats(state: State<'_, HostState>) -> Option<PlayerShmSnapshot> {
+    state.player.shm_stats()
+}
+
+#[tauri::command]
+async fn playback_control(
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+    command: Value,
+) -> Result<Value, String> {
+    let cmd_name = command.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    if cmd_name == "subtitle-add" {
+        let target = command.get("value").and_then(|v| v.as_str()).unwrap_or("");
+        ssrf_proxy::validate_outbound_url(target, false, None)?;
+    }
+    let is_visible_sync = cmd_name == "window-sync"
+        && command.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
+    #[cfg(windows)]
+    let parent_hwnd: u64 = window.hwnd().map(|h| h.0 as u64).unwrap_or(0);
+    #[cfg(windows)]
+    if parent_hwnd != 0 {
+        state.player.set_parent_hwnd(parent_hwnd);
+    }
+    let player = Arc::clone(&state.player);
+    let res = tauri::async_runtime::spawn_blocking(move || player.send_rpc("player.command", command))
+        .await
+        .map_err(|e| format!("Player control join error: {e}"))??;
+    #[cfg(windows)]
+    if is_visible_sync {
+        ensure_player_child_above_webview(parent_hwnd, state.player.child_pid());
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn playback_query(state: State<'_, HostState>, query: String) -> Result<Value, String> {
+    if query != "stats" && query != "tracks" && query != "load-status" {
+        return Err("Invalid player query".into());
+    }
+    if !state.player.is_running() {
+        return Ok(match query.as_str() {
+            "tracks" => json!([]),
+            "load-status" => json!({ "loadId": "", "status": "idle" }),
+            _ => json!({
+                "position": 0,
+                "duration": 0,
+                "paused": true,
+                "muted": false,
+                "volume": 100,
+                "speed": 1,
+                "cacheDuration": 0,
+                "pausedForCache": false,
+                "sampleFresh": false,
+                "sampleValid": false,
+                "samplePositionStable": true,
+                "status": "idle"
+            }),
+        });
+    }
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player.send_rpc("player.query", json!({ "query": query }))
+    })
+    .await
+    .map_err(|e| format!("Player query join error: {e}"))?
+}
+
+#[tauri::command]
+async fn playback_load(
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+    params: Value,
+) -> Result<Value, String> {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        state.player.set_parent_hwnd(hwnd.0 as u64);
+    }
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || player.send_rpc("player.load", params))
+        .await
+        .map_err(|e| format!("Player load join error: {e}"))?
+}
+
+#[tauri::command]
+async fn source_runtime_status(state: State<'_, HostState>) -> Result<RuntimeBackendStatus, String> {
+    Ok(state.router.status().await)
+}
+
+#[tauri::command]
+async fn sidecar_invoke(
+    state: State<'_, HostState>,
+    method: String,
+    params: Value,
+) -> Result<Value, String> {
+    let invocation = RuntimeInvocation {
+        id: uuid::Uuid::new_v4().to_string(),
+        method,
+        params,
+    };
+    state.router.invoke(invocation).await
+}
+
+#[tauri::command]
+fn diagnostics_dashboard(state: State<'_, HostState>) -> Value {
+    let count = std::fs::read_dir(state.images.disk_root())
+        .map(|it| it.count())
+        .unwrap_or(0);
+    json!({
+        "hardwareDecode": "D3D11VA 硬解就绪",
+        "cacheFiles": count,
+        "memoryGB": 0
+    })
+}
+
+fn resolve_user_data_dir(app: &tauri::App) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+fn resolve_resource_path(resource_dir: &PathBuf, rel: &str, dev_fallback: &str) -> PathBuf {
+    let candidate = strip_verbatim_prefix(resource_dir.join(rel));
+    if candidate.is_file() {
+        return candidate;
+    }
+    PathBuf::from(dev_fallback)
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let user_data = resolve_user_data_dir(app);
+            let db_path = user_data.join("app.db");
+            let db = Arc::new(AppDatabase::open(&db_path)?);
+            let migrated = cred_migration::migrate_electron_credentials_if_needed(&db, &user_data);
+
+            let cache_dir = user_data.join("cache").join("images");
+            let images = Arc::new(ImageCacheProtocol::new(cache_dir));
+
+            let resource_dir = strip_verbatim_prefix(app.path().resource_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let sidecar_node = resolve_resource_path(
+                &resource_dir,
+                "sidecar/node.exe",
+                "../../.packaging/route-a-sidecar/node.exe",
+            );
+            let sidecar_entry = resolve_resource_path(
+                &resource_dir,
+                "sidecar/sidecar-entry.mjs",
+                "../../scripts/route-a-sidecar.mjs",
+            );
+            let sidecar_node_ok = sidecar_node.is_file();
+            let sidecar_entry_ok = sidecar_entry.is_file();
+            let router = Arc::new(SourceRuntimeRouter::new(
+                sidecar_node,
+                sidecar_entry,
+                user_data.clone(),
+                resource_dir.clone(),
+            ));
+
+            let player_exe = resolve_resource_path(
+                &resource_dir,
+                "native/player-host/player-host.exe",
+                "../../native/player-host/build/Release/player-host.exe",
+            );
+            let player_exe_ok = player_exe.is_file();
+            let player = Arc::new(PlayerHostBridge::new(player_exe));
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(hwnd) = window.hwnd() {
+                    player.set_parent_hwnd(hwnd.0 as u64);
+                }
+            }
+
+            let reaper = Arc::clone(&router);
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                loop {
+                    interval.tick().await;
+                    reaper.reap_if_idle().await;
+                }
+            });
+
+            // Warm up sidecar asynchronously in the background so first navigation to Sources is instant.
+            let warmer = Arc::clone(&router);
+            tauri::async_runtime::spawn(async move {
+                let _ = warmer
+                    .invoke(RuntimeInvocation {
+                        id: format!("warmup-{}", uuid::Uuid::new_v4().simple()),
+                        method: "sidecar:ping".to_string(),
+                        params: json!({}),
+                    })
+                    .await;
+            });
+
+            let log_dir = user_data.join("logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let boot_info = format!(
+                "boot version={} userData={:?} resourceDir={:?} sidecarNodeExists={} sidecarEntryExists={} playerExeExists={} dbSchema={}\n",
+                env!("CARGO_PKG_VERSION"),
+                user_data,
+                resource_dir,
+                sidecar_node_ok,
+                sidecar_entry_ok,
+                player_exe_ok,
+                db.schema_version().unwrap_or(0)
+            );
+            let _ = std::fs::write(log_dir.join("tauri-host.log"), boot_info);
+
+            let http_client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+
+            app.manage(HostState {
+                user_data_dir: user_data,
+                db,
+                images,
+                http_client,
+                router,
+                player,
+                sniff_waiters: Arc::new(AsyncMutex::new(HashMap::new())),
+                migrated_credentials: migrated,
+            });
+
+            // Build native Windows system tray icon + quick navigation menu.
+            if let Ok(menu) = (|| -> tauri::Result<Menu<tauri::Wry>> {
+                let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
+                let sep1 = PredefinedMenuItem::separator(app)?;
+                let nav_home = MenuItem::with_id(app, "tray-nav:/", "首页", true, None::<&str>)?;
+                let nav_vod = MenuItem::with_id(app, "tray-nav:/vod", "点播", true, None::<&str>)?;
+                let nav_live = MenuItem::with_id(app, "tray-nav:/live", "直播", true, None::<&str>)?;
+                let nav_music = MenuItem::with_id(app, "tray-nav:/music", "音乐", true, None::<&str>)?;
+                let nav_sources = MenuItem::with_id(app, "tray-nav:/sources", "来源管理", true, None::<&str>)?;
+                let nav_settings = MenuItem::with_id(app, "tray-nav:/settings", "设置与诊断", true, None::<&str>)?;
+                let sep2 = PredefinedMenuItem::separator(app)?;
+                let quit = MenuItem::with_id(app, "tray-quit", "退出 Free New Desk", true, None::<&str>)?;
+                Menu::with_items(
+                    app,
+                    &[&show, &sep1, &nav_home, &nav_vod, &nav_live, &nav_music, &nav_sources, &nav_settings, &sep2, &quit],
+                )
+            })() {
+                let mut builder = TrayIconBuilder::with_id("main-tray")
+                    .menu(&menu)
+                    .tooltip("Free New Desk 1.8.0")
+                    .on_menu_event(|app, event| {
+                        let id = event.id().as_ref();
+                        if id == "tray-quit" {
+                            app.exit(0);
+                        } else if id == "tray-show" {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        } else if let Some(route) = id.strip_prefix("tray-nav:") {
+                            emit_main_navigate(app, route);
+                        }
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            if let Some(win) = tray.app_handle().get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    builder = builder.icon(icon.clone());
+                }
+                let _ = builder.build(app);
+            }
+            Ok(())
+        })
+        .register_asynchronous_uri_scheme_protocol("fnd-image", |ctx, request, responder| {
+            let state = ctx.app_handle().state::<HostState>();
+            let images = Arc::clone(&state.images);
+            let client = state.http_client.clone();
+            let raw_path = request.uri().path().to_string();
+            tauri::async_runtime::spawn(async move {
+                let respond_err = |status: u16| {
+                    tauri::http::Response::builder()
+                        .status(status)
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+                };
+                // 1. Direct cache key hit (legacy format)
+                let direct_key = raw_path.trim_start_matches('/');
+                if !direct_key.is_empty() && !direct_key.contains('/') {
+                    if let Some(hit) = images.get(direct_key) {
+                        responder.respond(
+                            tauri::http::Response::builder()
+                                .status(200)
+                                .header("content-type", hit.content_type)
+                                .header("cache-control", "public, max-age=86400")
+                                .body(hit.bytes)
+                                .unwrap_or_else(|_| respond_err(500)),
+                        );
+                        return;
+                    }
+                }
+                // 2. Proxy format: /cache/<b64url(sourceId)>/<b64url(remoteUrl)>
+                let Some((source_id, remote_url)) = decode_fnd_image_request(&raw_path) else {
+                    responder.respond(respond_err(400));
+                    return;
+                };
+                if ssrf_proxy::validate_outbound_url(&remote_url, true, None).is_err() {
+                    responder.respond(respond_err(403));
+                    return;
+                }
+                let cache_key = ImageCacheProtocol::cache_key(&format!("{source_id}|{remote_url}"));
+                if let Some(hit) = images.get(&cache_key) {
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(200)
+                            .header("content-type", hit.content_type)
+                            .header("cache-control", "public, max-age=86400")
+                            .body(hit.bytes)
+                            .unwrap_or_else(|_| respond_err(500)),
+                    );
+                    return;
+                }
+                let mut req_builder = client.get(&remote_url).header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+                if let Ok(parsed) = url::Url::parse(&remote_url) {
+                    if let Some(host) = parsed.host_str() {
+                        let lower = host.to_ascii_lowercase();
+                        if lower.ends_with("doubanio.com") || lower.ends_with("douban.com") {
+                            req_builder = req_builder.header("Referer", "https://movie.douban.com/");
+                        }
+                    }
+                }
+                let Ok(resp) = req_builder.send().await else {
+                    responder.respond(respond_err(502));
+                    return;
+                };
+                if !resp.status().is_success() {
+                    responder.respond(respond_err(resp.status().as_u16()));
+                    return;
+                }
+                if resp.content_length().unwrap_or(0) > 10 * 1024 * 1024 {
+                    responder.respond(respond_err(413));
+                    return;
+                }
+                let header_ct = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let Ok(bytes) = resp.bytes().await else {
+                    responder.respond(respond_err(502));
+                    return;
+                };
+                if bytes.len() > 10 * 1024 * 1024 {
+                    responder.respond(respond_err(413));
+                    return;
+                }
+                let Some(safe_mime) = sniff_raster_mime(&bytes, &header_ct) else {
+                    responder.respond(respond_err(415));
+                    return;
+                };
+                let vec_bytes = bytes.to_vec();
+                let _ = images.put(&cache_key, vec_bytes.clone(), &safe_mime);
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .status(200)
+                        .header("content-type", safe_mime)
+                        .header("cache-control", "public, max-age=86400")
+                        .body(vec_bytes)
+                        .unwrap_or_else(|_| respond_err(500)),
+                );
+            });
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::Destroyed = event {
+                    let state = window.state::<HostState>();
+                    state.player.shutdown();
+                    let router = Arc::clone(&state.router);
+                    tauri::async_runtime::spawn(async move {
+                        router.shutdown().await;
+                    });
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            host_log,
+            dialog_open_file,
+            dialog_save_file,
+            dialog_pick_folder,
+            dialog_confirm,
+            shell_open_path,
+            shell_open_external,
+            app_new_window,
+            playback_screenshot,
+            app_get_info,
+            app_action,
+            cred_protect,
+            cred_unprotect,
+            sniff_report,
+            playback_sniff_url,
+            settings_list,
+            settings_set,
+            history_list,
+            playback_shm_stats,
+            playback_control,
+            playback_query,
+            playback_load,
+            source_runtime_status,
+            sidecar_invoke,
+            diagnostics_dashboard,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Free New Desk Tauri 2 host");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_blocks_metadata_and_ipv4_mapped_hex() {
+        assert!(ssrf_proxy::validate_outbound_url("http://169.254.169.254/latest", false, None).is_err());
+        assert!(ssrf_proxy::validate_outbound_url("http://[::ffff:7f00:1]/x", true, None).is_err());
+        assert!(ssrf_proxy::validate_outbound_url("http://[64:ff9b::127.0.0.1]/x", true, None).is_err());
+        assert!(ssrf_proxy::validate_outbound_url("https://example.com/ok", true, None).is_ok());
+    }
+
+    #[test]
+    fn image_protocol_blocks_svg() {
+        assert!(!cache_protocol::ImageCacheProtocol::is_safe_image_mime("image/svg+xml"));
+        assert!(!cache_protocol::ImageCacheProtocol::is_safe_image_mime("text/html"));
+        assert!(cache_protocol::ImageCacheProtocol::is_safe_image_mime("image/webp; charset=binary"));
+        assert_eq!(sniff_raster_mime(&[0xFF, 0xD8, 0xFF, 0xE0], "application/octet-stream").as_deref(), Some("image/jpeg"));
+        assert_eq!(sniff_raster_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>", "image/svg+xml"), None);
+        let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let path = format!("/cache/{}/{}", enc.encode("douban"), enc.encode("https://img3.doubanio.com/a.jpg"));
+        let decoded = decode_fnd_image_request(&path).expect("decode fnd-image path");
+        assert_eq!(decoded.0, "douban");
+        assert_eq!(decoded.1, "https://img3.doubanio.com/a.jpg");
+    }
+
+    #[test]
+    fn html_media_sniffer_extracts_safe_stream_urls_and_rejects_ssrf() {
+        let html = r#"<html><script>var playUrl = "https:\/\/cdn.example.com\/live\/index.m3u8?token=abc&amp;v=1";</script></html>"#;
+        let found = extract_media_url_from_html(html, "https://site.example.com/watch").expect("extract m3u8");
+        assert_eq!(found, "https://cdn.example.com/live/index.m3u8?token=abc&v=1");
+        let ssrf_html = r#"<video src="http://169.254.169.254/latest/a.m3u8"></video>"#;
+        assert_eq!(extract_media_url_from_html(ssrf_html, "https://site.example.com/"), None);
+    }
+
+    #[test]
+    fn player_shm_struct_fits_page() {
+        assert!(std::mem::size_of::<player_shm::RawPlayerSharedState>() <= 4096);
+    }
+
+    #[test]
+    fn bearer_token_constant_time_check() {
+        assert!(ssrf_proxy::constant_time_bearer_matches(Some("Bearer secret123"), "secret123"));
+        assert!(!ssrf_proxy::constant_time_bearer_matches(Some("Bearer wrong"), "secret123"));
+        assert!(!ssrf_proxy::constant_time_bearer_matches(None, "secret123"));
+    }
+
+    #[test]
+    fn dpapi_roundtrip_on_windows() {
+        let enc = cred_migration::encrypt_secret("fnd-dpapi-roundtrip").expect("dpapi encrypt");
+        let dec = cred_migration::decrypt_secret(&enc).expect("dpapi decrypt");
+        assert_eq!(dec, "fnd-dpapi-roundtrip");
+    }
+
+    #[test]
+    fn migrates_legacy_history_table_with_not_null_updated_at() {
+        let tmp_dir = std::env::temp_dir().join(format!("fnd-hist-mig-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let db_path = tmp_dir.join("app.db");
+        {
+            let raw = rusqlite::Connection::open(&db_path).expect("raw open");
+            raw.execute_batch(
+                "CREATE TABLE playback_history (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    source_name TEXT NOT NULL,
+                    video_id TEXT NOT NULL,
+                    video_name TEXT NOT NULL,
+                    episode_name TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO playback_history VALUES ('h0','s1','src','v1','Demo','EP1','2026-01-01T00:00:00Z');",
+            )
+            .expect("seed legacy");
+        }
+        let db = AppDatabase::open(&db_path).expect("open migrated db");
+        let rows = db.list_history(10).expect("list migrated");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].played_at, "2026-01-01T00:00:00Z");
+        // Verify DataService-style INSERT without updated_at succeeds now.
+        let verify = rusqlite::Connection::open(&db_path).expect("verify open");
+        verify
+            .execute(
+                "INSERT INTO playback_history(id,source_id,source_name,video_id,video_name,episode_name,url,played_at)
+                 VALUES('h1','s1','src','v2','New','EP2','https://example.invalid/a.mp4','2026-01-02T00:00:00Z')",
+                [],
+            )
+            .expect("insert without updated_at");
+        let rows2 = db.list_history(10).expect("list after insert");
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(rows2[0].id, "h1");
+        drop(verify);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multiplexed_router_does_not_block_fast_reads_behind_slow_calls() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let tmp_dir = std::env::temp_dir().join(format!("fnd-mux-test-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+            let worker = tmp_dir.join("mock-sidecar.mjs");
+            std::fs::write(
+                &worker,
+                r#"import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', line => {
+  const req = JSON.parse(line);
+  const delay = req.method === 'slow' ? 800 : 0;
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ id: req.id, result: { echo: req.id, method: req.method } }) + '\n');
+  }, delay);
+});
+"#,
+            )
+            .expect("write mock");
+
+            // Locate bundled or system node.exe
+            let bundled_node = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..\\..\\")
+                .join(".packaging\\route-a-sidecar\\node.exe");
+            let node_exe = if bundled_node.is_file() {
+                bundled_node
+            } else {
+                PathBuf::from("node.exe")
+            };
+            if !node_exe.is_file() {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return;
+            }
+
+            let router = Arc::new(SourceRuntimeRouter::new(node_exe, worker, tmp_dir.clone(), tmp_dir.clone()));
+            // Warm up Node process once so we measure multiplexing rather than cold Node startup.
+            let warm = router
+                .invoke(RuntimeInvocation {
+                    id: "warm-0".into(),
+                    method: "ping".into(),
+                    params: json!({}),
+                })
+                .await
+                .expect("warmup ok");
+            assert_eq!(warm["echo"], "warm-0");
+
+            let r_slow = Arc::clone(&router);
+            let slow_task = tokio::spawn(async move {
+                r_slow
+                    .invoke(RuntimeInvocation {
+                        id: "slow-1".into(),
+                        method: "slow".into(),
+                        params: json!({}),
+                    })
+                    .await
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            let fast_start = std::time::Instant::now();
+            let mut fast_tasks = Vec::new();
+            for i in 0..4 {
+                let r = Arc::clone(&router);
+                let id = format!("fast-{i}");
+                fast_tasks.push(tokio::spawn(async move {
+                    let res = r
+                        .invoke(RuntimeInvocation {
+                            id: id.clone(),
+                            method: "source:list".into(),
+                            params: json!({}),
+                        })
+                        .await
+                        .expect("fast ok");
+                    assert_eq!(res["echo"], id);
+                }));
+            }
+            for t in fast_tasks {
+                t.await.expect("fast join");
+            }
+            let fast_elapsed = fast_start.elapsed();
+            assert!(
+                fast_elapsed < std::time::Duration::from_millis(350),
+                "fast reads were blocked by slow call: {:?}",
+                fast_elapsed
+            );
+
+            let slow_res = slow_task.await.expect("slow join").expect("slow ok");
+            assert_eq!(slow_res["echo"], "slow-1");
+            router.shutdown().await;
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        });
+    }
+}

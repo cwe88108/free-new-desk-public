@@ -24,13 +24,32 @@ for(const workspaceRoot of workspaceRoots){
     if(typeof manifest.name!=='string'||!manifest.name.startsWith('@free-new-desk/'))continue;
     const dist=path.join(workspace,'dist');if(!await exists(dist))continue;
     const target=path.join(stagingRoot,...packageParts(manifest.name));await mkdir(target,{recursive:true});
-    await cp(dist,path.join(target,'dist'),{recursive:true});await cp(manifestPath,path.join(target,'package.json'));
+    await cp(dist,path.join(target,'dist'),{recursive:true,filter:shouldCopyRuntimePath});await cp(manifestPath,path.join(target,'package.json'));
     staged.push({name:manifest.name,version:String(manifest.version??'0.0.0'),source:path.relative(root,workspace)});workspaceManifests.push(manifest);
   }
 }const externalSeen=new Set();const queue=[];
-function enqueueFrom(manifest,requestedBy){for(const[name]of Object.entries(manifest.dependencies??{}))if(!name.startsWith('@free-new-desk/'))queue.push({name,required:true,requestedBy});for(const[name]of Object.entries(manifest.optionalDependencies??{}))if(!name.startsWith('@free-new-desk/'))queue.push({name,required:false,requestedBy});for(const[name]of Object.entries(manifest.peerDependencies??{}))if(!name.startsWith('@free-new-desk/'))queue.push({name,required:false,requestedBy});}
+const rendererOrBuildOnly=new Set(['vue','vue-router','pinia','typescript','@vue/compiler-sfc','@vue/compiler-dom','@vue/compiler-core','@vue/compiler-ssr','@vue/runtime-dom','@vue/runtime-core','@vue/reactivity','@vue/shared','@vue/server-renderer']);
+function shouldCopyRuntimePath(sourcePath){
+  const normalized=sourcePath.replace(/\\/g,'/');
+  const base=path.basename(sourcePath).toLowerCase();
+  if(/\.(?:d\.c?m?ts|map|tsbuildinfo)$/.test(base))return false;
+  if(/\/node_modules\/zod\/src(?:\/|$)/.test(normalized))return false;
+  if(/\/(?:__tests__|test|tests|example|examples|docs?)(?:\/|$)/.test(normalized)&&!/\/@free-new-desk\//.test(normalized))return false;
+  if(/^(?:readme|changelog|history|contributing)\.md$/i.test(base))return false;
+  return true;
+}
+function enqueueFrom(manifest,requestedBy){
+  for(const[name]of Object.entries(manifest.dependencies??{})){
+    if(name.startsWith('@free-new-desk/')||rendererOrBuildOnly.has(name))continue;
+    queue.push({name,required:true,requestedBy});
+  }
+  for(const[name]of Object.entries(manifest.optionalDependencies??{})){
+    if(name.startsWith('@free-new-desk/')||rendererOrBuildOnly.has(name))continue;
+    queue.push({name,required:false,requestedBy});
+  }
+}
 for(const manifest of workspaceManifests)enqueueFrom(manifest,manifest.name);
-// Desktop production dependencies must be covered by the same runtime manifest.
+// Desktop main/worker production dependencies must be covered by the same runtime manifest (renderer bundles Vue via Vite).
 for(const relative of ['package.json','apps/desktop/package.json']){
   const manifest=await readJson(path.join(root,relative));enqueueFrom(manifest,manifest.name);
 }
@@ -39,7 +58,7 @@ while(queue.length){
   const source=path.join(root,'node_modules',...packageParts(item.name)),manifestPath=path.join(source,'package.json');
   if(!await exists(manifestPath)){if(item.required)throw new Error(`Runtime dependency ${item.name} required by ${item.requestedBy} is not installed`);continue;}
   externalSeen.add(item.name);const manifest=await readJson(manifestPath),target=path.join(stagingRoot,...packageParts(item.name));
-  await mkdir(path.dirname(target),{recursive:true});await cp(source,target,{recursive:true});
+  await mkdir(path.dirname(target),{recursive:true});await cp(source,target,{recursive:true,filter:shouldCopyRuntimePath});
   externalStaged.push({name:item.name,version:String(manifest.version??'0.0.0'),requestedBy:item.requestedBy});enqueueFrom(manifest,item.name);
 }
 

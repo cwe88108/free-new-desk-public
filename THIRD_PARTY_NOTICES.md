@@ -4,11 +4,11 @@ Free New Desk is a clean implementation. Third-party dependencies retain their o
 
 | Name | Version | License | Source | Bundled |
 | --- | --- | --- | --- | --- |
-| Electron | 44.7.0 | MIT | https://github.com/electron/electron | Yes |
+| Electron | 44.9.1 | MIT | https://github.com/electron/electron | Yes |
 | Vue | 3.5.43 | MIT | https://github.com/vuejs/core | Yes |
 | Pinia | 3.0.3 | MIT | https://github.com/vuejs/pinia | Yes |
 | Vue Router | 4.5.1 | MIT | https://github.com/vuejs/router | Yes |
-| Zod | 3.25.76 | MIT | https://github.com/colinhacks/zod | Yes |
+| Zod | 4.6.7 | MIT | https://github.com/colinhacks/zod | Yes |
 | music-metadata | 11.16.1 | MIT | https://github.com/Borewit/music-metadata | Yes |
 | mpv / libmpv | commit `8ca245f213` | LGPL-2.1-or-later build; bundled FFmpeg declared LGPLv3 by provider | https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-11-03-8ca245f213 | Windows package |
 

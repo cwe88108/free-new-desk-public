@@ -24,7 +24,8 @@ const STATS_HARD_EXPIRY_MS=15_000;
 function headerKey(headers:Record<string,string>,name:string):string|undefined{return Object.keys(headers).find(key=>key.toLowerCase()===name.toLowerCase());}
 function hasHeader(headers:Record<string,string>,name:string):boolean{return Boolean(headerKey(headers,name));}
 function withUserAgent(headers:Record<string,string>,value:string):Record<string,string>{const next={...headers};const key=headerKey(next,'User-Agent');if(key&&key!=='User-Agent')delete next[key];next['User-Agent']=value;return next;}
-function headerFields(headers:Record<string,string>):string{return Object.entries(headers).map(([key,value])=>`${key}: ${value}`).join(',');}
+function sanitizeMpvHeaderPart(value:string):string{return value.replace(/[\r\n]+/g,'').replace(/,/g,'%2C').trim();}
+function headerFields(headers:Record<string,string>):string{return Object.entries(headers).map(([key,value])=>[sanitizeMpvHeaderPart(key),sanitizeMpvHeaderPart(value)] as const).filter(([key,value])=>Boolean(key)&&Boolean(value)).map(([key,value])=>`${key}: ${value}`).join(',');}
 function runtimeMeta(context:PlayerLoadContext):Partial<PlaybackSessionSnapshot>{return{...(context.sourceId?{sourceId:context.sourceId}:{}),...(context.channelId?{channelId:context.channelId}:{}),...(context.routeIndex!==undefined?{routeIndex:context.routeIndex}:{}),...(context.routeCount!==undefined?{routeCount:context.routeCount}:{}),...(context.videoId?{videoId:context.videoId}:{}),...(context.episodeId?{episodeId:context.episodeId}:{}),...(context.trackId?{trackId:context.trackId}:{}),...(context.queueItemId?{queueItemId:context.queueItemId}:{})};}
 class PlayerRemoteError extends Error{constructor(message:string){super(message);this.name='PlayerRemoteError';}}
 class PlayerTransportTimeoutError extends Error{constructor(readonly method:string,readonly timeoutMs:number){super(`PlayerHost timeout after ${timeoutMs/1000}s: ${method}`);this.name='PlayerTransportTimeoutError';}}
@@ -102,10 +103,11 @@ export class PlayerClient{
     const requestedAt=performance.now();
     const originalHeaders={...(request.headers??{})};
     const explicitUserAgent=Boolean(request.headerFields)||hasHeader(originalHeaders,'User-Agent');
+    const authenticatedRequest=hasHeader(originalHeaders,'Authorization');
     const isHttp=/^https?:\/\//i.test(request.url);
     const baseHeaders=isHttp&&!explicitUserAgent?withUserAgent(originalHeaders,browserUserAgent):originalHeaders;
     const attempts:Record<string,string>[]=[baseHeaders];
-    if(isHttp&&!explicitUserAgent)for(const userAgent of compatibilityUserAgents)attempts.push(withUserAgent(originalHeaders,userAgent));
+    if(isHttp&&!explicitUserAgent&&!authenticatedRequest&&request.profile!=='music')for(const userAgent of compatibilityUserAgents)attempts.push(withUserAgent(originalHeaders,userAgent));
     let lastError:unknown;
 
     for(let index=0;index<attempts.length;index+=1){
@@ -377,18 +379,22 @@ export class PlayerClient{
       if(!this.#pipeName){reject(new Error('PlayerHost pipe is unavailable'));return;}
       const transportStarted=performance.now(),surfaceCommand=params.command==='window-sync';
       const socket=net.createConnection(this.#pipeName);
-      let buffer='';
-      const timeoutMs=10_000;
+      let buffer='',settled=false;
+      const timeoutMs=10_000,maxResponseBytes=256*1024;
       let transportRecorded=false;
       const finishTiming=()=>{if(surfaceCommand&&!transportRecorded){transportRecorded=true;this.recordMetric('surfacePipeRoundTripMs',performance.now()-transportStarted);this.recordMetric('surfacePipePending',0);}};
+      const fail=(err:Error)=>{if(settled)return;settled=true;finishTiming();clearTimeout(timer);socket.destroy();reject(err);};
       if(surfaceCommand){this.recordMetric('surfaceCommandVisible',params.visible===false?0:1);this.recordMetric('surfacePipePending',1);}
-      const timer=setTimeout(()=>{finishTiming();socket.destroy();reject(new PlayerTransportTimeoutError(method,timeoutMs));},timeoutMs);
+      const timer=setTimeout(()=>{fail(new PlayerTransportTimeoutError(method,timeoutMs));},timeoutMs);
       socket.setEncoding('utf8');
       socket.on('connect',()=>{if(surfaceCommand)this.recordMetric('surfacePipeConnectMs',performance.now()-transportStarted);socket.write(`${JSON.stringify({id:randomUUID(),method,params})}\n`);});
       socket.on('data',chunk=>{
+        if(settled)return;
         buffer+=chunk;
+        if(buffer.length>maxResponseBytes){fail(new PlayerTransportConnectionError(method,'EMSGSIZE','PlayerHost response exceeded 256 KiB limit'));return;}
         const newline=buffer.indexOf('\n');
         if(newline<0)return;
+        settled=true;
         clearTimeout(timer);
         const line=buffer.slice(0,newline);
         // This RPC owns one response. Close both pipe directions immediately so a
@@ -404,7 +410,9 @@ export class PlayerClient{
           else resolve(response.result);
         }catch(error){finishTiming();reject(error instanceof Error?error:new Error(String(error)));}
       });
-      socket.on('error',error=>{finishTiming();clearTimeout(timer);const code=(error as NodeJS.ErrnoException).code??'UNKNOWN';reject(new PlayerTransportConnectionError(method,code,error.message));});
+      socket.on('end',()=>{fail(new PlayerTransportConnectionError(method,'EOF','PlayerHost closed pipe before response'));});
+      socket.on('close',()=>{fail(new PlayerTransportConnectionError(method,'ECONNRESET','PlayerHost pipe closed'));});
+      socket.on('error',error=>{const code=(error as NodeJS.ErrnoException).code??'UNKNOWN';fail(new PlayerTransportConnectionError(method,code,error.message));});
     });
   }
 }

@@ -78,8 +78,18 @@ function addChannel(channels:LiveChannel[],name:string,rawUrls:string[],group:st
   channels.push({id:idFor(`${group}\u0000${name}\u0000${urls[0]}`),name,url:urls[0] as string,...(urls.length>1?{urls}:{}),group,...(Object.keys(headers).length?{headers}:{}),...(meta.logo?{logo:meta.logo}:{}),...(meta.tvgId?{tvgId:meta.tvgId}:{})});
 }
 
+function normalizeLiveText(input:string):string{
+  const clean=input.replace(/^\uFEFF/,'');
+  if(!/<br\s*\/?>/i.test(clean))return clean;
+  if(/<!doctype\s+html/i.test(clean)&&!/,#genre#|#EXTM3U|#EXTINF:/i.test(clean))return clean;
+  return clean
+    .replace(/<br\s*\/?>/gi,'\n')
+    .replace(/<\/?(?:pre|code|p|div|html|head|body)[^>]*>/gi,'\n')
+    .replace(/&amp;/gi,'&');
+}
+
 export function parseM3U(input:string):LiveGroup[]{
-  const lines=input.replace(/^\uFEFF/,'').split(/\r?\n/);
+  const lines=normalizeLiveText(input).split(/\r?\n/);
   const channels:LiveChannel[]=[];
   let meta:Record<string,string>={};
   let headers:Record<string,string>={};
@@ -105,7 +115,7 @@ export function parseM3U(input:string):LiveGroup[]{
 export function parseTxt(input:string):LiveGroup[]{
   const channels:LiveChannel[]=[];
   let group='未分组';
-  for(const raw of input.replace(/^\uFEFF/,'').split(/\r?\n/)){
+  for(const raw of normalizeLiveText(input).split(/\r?\n/)){
     const line=raw.trim();
     if(!line||line.startsWith('#'))continue;
     if(/,#genre#$/i.test(line)){group=line.replace(/,#genre#$/i,'').trim()||'未分组';continue;}
@@ -143,7 +153,7 @@ export function parseJson(input:string):LiveGroup[]{
 }
 
 export function parseLivePlaylist(input:string):LiveGroup[]{
-  const trimmed=input.trim();
+  const trimmed=normalizeLiveText(input).trim();
   if(trimmed.startsWith('{')||trimmed.startsWith('['))return parseJson(trimmed);
   if(/^#EXTM3U/i.test(trimmed)||/#EXTINF:/i.test(trimmed))return parseM3U(trimmed);
   return parseTxt(trimmed);

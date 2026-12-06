@@ -20,7 +20,7 @@ async function limited<T>(items:T[], limit:number, work:(item:T)=>Promise<void>)
   let cursor=0;const runners=Array.from({length:Math.min(limit,items.length)},async()=>{while(cursor<items.length){const item=items[cursor++];if(item!==undefined)await work(item);}});await Promise.all(runners);
 }
 function relDir(root:string,dir:string):string{return path.relative(root,dir).replaceAll('\\','/');}
-function resolveCheckpointDir(root:string,relative:string):string{const full=path.resolve(root,...relative.split('/').filter(Boolean));if(full!==root&&!full.startsWith(root+path.sep))throw new Error('扫描 checkpoint 越界');return full;}
+function resolveCheckpointDir(root:string,relative:string):string{const full=path.resolve(root,...relative.split('/').filter(Boolean));const prefix=root.endsWith(path.sep)?root:root+path.sep;if(full!==root&&!full.startsWith(prefix))throw new Error('扫描 checkpoint 越界');return full;}
 
 export function albumIdentity(track:Pick<MusicTrack,'album'|'artist'|'relativePath'|'sourceId'> & Partial<MusicTrack>):string{
   const norm=(s:string)=>s.normalize('NFKC').trim().toLocaleLowerCase('en-US');
@@ -47,7 +47,14 @@ export async function scanMusicFilesystem(
   let batch:MusicTrack[]=[];const referenced=new Set<string>();
   const key=(s:string)=>process.platform==='win32'?s.toLowerCase():s;
   const info=await withTimeout('读取音乐来源',stat(root));if(!info.isDirectory())throw new Error('来源不是可访问的目录');
-  async function flush(){if(!batch.length)return;const sending=batch;batch=[];sequence++;await send({type:'batch',tracks:sending,processed,discovered,failed,sequence});}
+  let flushQueue:Promise<void>=Promise.resolve();
+  async function flush(){
+    if(!batch.length)return;
+    const sending=batch;batch=[];
+    const run=flushQueue.then(async()=>{sequence++;await send({type:'batch',tracks:sending,processed,discovered,failed,sequence});});
+    flushQueue=run.catch(()=>{});
+    await run;
+  }
   async function emitCheckpoint(){
     await flush();
     const value:MusicScanCheckpoint={pendingDirectories:pending.map(dir=>relDir(root,dir)),sequence,discovered,processed,failed};

@@ -22,11 +22,20 @@ const sourceHealthy=ref<boolean|null>(null);
 const navigatingPath=ref('');
 const menuOpen=ref(false);
 const titleMenuButton=ref<HTMLButtonElement|null>(null);
+const titleActionsRef=ref<HTMLElement|null>(null);
 const firstTitleMenuAction=ref<HTMLButtonElement|null>(null);
+let seasonChangeSeq=0;
 watch(menuOpen, value => {
   setNativeSurfaceOccluded('title-menu', value);
   if(value)void nextTick(()=>firstTitleMenuAction.value?.focus());
 });
+watch(()=>route.path,()=>{menuOpen.value=false;});
+function closeTitleMenuOutside(event:MouseEvent){
+  if(!menuOpen.value)return;
+  const target=event.target as Node|null;
+  if(target&&titleActionsRef.value?.contains(target))return;
+  menuOpen.value=false;
+}
 function dismissTitleMenu(event:KeyboardEvent){
   if(!menuOpen.value)return;
   event.preventDefault();
@@ -47,10 +56,11 @@ async function changeSeason(event: Event) {
   const select = event.target as HTMLSelectElement;
   const season = SEASONS.find(choice => choice.id === select.value);
   if (!season) return;
+  const seq = ++seasonChangeSeq;
   try {
     await saveAppearance('ui.season', season.id);
   } catch (error) {
-    select.value = appearance.value['ui.season'];
+    if (seq === seasonChangeSeq) select.value = appearance.value['ui.season'];
     toast.error('保存主题失败', String(error));
   }
 }
@@ -72,6 +82,7 @@ const systemItems=[
 ] as const;
 const current=computed(()=>route.path);
 async function navigate(path:string){
+  menuOpen.value=false;
   if(navigatingPath.value||current.value===path)return;
   navigatingPath.value=path;
   const started=performance.now();
@@ -84,10 +95,10 @@ async function navigate(path:string){
     navigatingPath.value='';
   }
 }
-async function appAction(action:'reload'|'devtools'|'quit'){menuOpen.value=false;await window.desktop.app.action(action);}
+async function appAction(action:'reload'|'devtools'|'quit'){menuOpen.value=false;try{await window.desktop.app.action(action);}catch(error){toast.error('应用操作失败',error instanceof Error?error.message:String(error));}}
 async function refreshPlayer(){await refreshPlaybackClock().catch(()=>undefined);}
-async function playerControl(command:'pause'|'mute',value:boolean){await window.desktop.playback.control({command,value});await refreshPlayer();}
-async function setVolume(event:Event){const value=Number((event.target as HTMLInputElement).value);await window.desktop.playback.control({command:'volume',value});await refreshPlayer();}
+async function playerControl(command:'pause'|'mute',value:boolean){try{await window.desktop.playback.control({command,value});await refreshPlayer();}catch(error){toast.error('播放器控制失败',error instanceof Error?error.message:String(error));}}
+async function setVolume(event:Event){const value=Number((event.target as HTMLInputElement).value);try{await window.desktop.playback.control({command:'volume',value});await refreshPlayer();}catch(error){toast.error('调整音量失败',error instanceof Error?error.message:String(error));}}
 const mediaStatus=computed(()=>{
   const status=clockRuntime.value.status;
   if(status==='ended')return '播放结束';
@@ -118,9 +129,10 @@ onMounted(async()=>{
   renderModeListener=(event:Event)=>{const value=(event as CustomEvent<string>).detail;renderMode.value=value==='no'?'软件解码（CPU）':'硬件加速（GPU）';};
   window.addEventListener('fnd:render-mode',renderModeListener);
   window.addEventListener('keydown',focusPageSearch);
+  window.addEventListener('pointerdown',closeTitleMenuOutside);
   await refreshPlayer();
 });
-onBeforeUnmount(()=>{stopMusicPlaybackController();removeSourcesListener?.();removeHealthListener?.();removeNavigateListener?.();if(renderModeListener)window.removeEventListener('fnd:render-mode',renderModeListener);window.removeEventListener('keydown',focusPageSearch);});
+onBeforeUnmount(()=>{stopMusicPlaybackController();removeSourcesListener?.();removeHealthListener?.();removeNavigateListener?.();if(renderModeListener)window.removeEventListener('fnd:render-mode',renderModeListener);window.removeEventListener('keydown',focusPageSearch);window.removeEventListener('pointerdown',closeTitleMenuOutside);});
 </script>
 
 <template>
@@ -130,7 +142,7 @@ onBeforeUnmount(()=>{stopMusicPlaybackController();removeSourcesListener?.();rem
         <img class="brand-mark" :src="appIconUrl" alt="" aria-hidden="true"/>
         <strong>Free New Desk</strong>
       </div>
-      <div class="title-actions" @keydown.esc="dismissTitleMenu">
+      <div ref="titleActionsRef" class="title-actions" @keydown.esc="dismissTitleMenu">
         <button ref="titleMenuButton" class="title-menu-button" aria-label="扩展菜单" :aria-expanded="menuOpen" @click="menuOpen=!menuOpen"><AppIcon name="action-more" :size="18"/></button>
         <div v-if="menuOpen" class="title-menu">
           <button ref="firstTitleMenuAction" @click="appAction('reload')">刷新界面</button>

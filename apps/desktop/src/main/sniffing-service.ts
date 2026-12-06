@@ -31,12 +31,28 @@ function isPlayableResponse({url,statusCode,responseHeaders,resourceType}:OnHead
   return MEDIA_TYPE.test(contentType)||MEDIA_URL.test(url);
 }
 
+const BLOCKED_SNIFF_HOSTS=new Set(['169.254.169.254','metadata.google.internal']);
+function isAllowedSniffUrl(value:string):boolean{
+  try{
+    const parsed=new URL(value);
+    if(parsed.protocol!=='http:'&&parsed.protocol!=='https:')return false;
+    const host=parsed.hostname.toLowerCase().replace(/^\[|\]$/g,'');
+    if(BLOCKED_SNIFF_HOSTS.has(host))return false;
+    return true;
+  }catch{return false;}
+}
+function sanitizeHeaderToken(value:string):string{return value.replace(/[\r\n]+/g,'').trim();}
+
 export class SniffingService {
   async resolve(sourceId:string,pageUrl:string,headers:Record<string,string>={},timeoutMs=12_000,signal?:AbortSignal):Promise<SniffedMedia>{
+    if(!isAllowedSniffUrl(pageUrl))throw new Error('[PLAY_PARSER_FAILED] Unsupported or blocked sniff URL');
     const sourceHash=createHash('sha256').update(sourceId).digest('hex').slice(0,12);
     const partition=`sniff_${sourceHash}_${randomUUID()}`;
     const window=new BrowserWindow({show:false,width:800,height:600,webPreferences:{nodeIntegration:false,contextIsolation:true,sandbox:true,webSecurity:true,partition}});
     const session=window.webContents.session;
+    window.webContents.setWindowOpenHandler?.(()=>({action:'deny'}));
+    window.webContents.on?.('will-navigate',(event,target)=>{if(!isAllowedSniffUrl(target))event.preventDefault();});
+    session.setPermissionRequestHandler?.((_wc,_permission,callback)=>callback(false));
     return new Promise<SniffedMedia>((resolve,reject)=>{
       let settled=false;
       let timer:ReturnType<typeof setTimeout>|undefined;
@@ -48,7 +64,9 @@ export class SniffingService {
         signal?.removeEventListener('abort',abort);
         session.webRequest.onBeforeSendHeaders(REQUEST_FILTER,null);
         session.webRequest.onHeadersReceived(REQUEST_FILTER,null);
+        session.webRequest.onErrorOccurred?.(REQUEST_FILTER,null);
         capturedHeaders.clear();
+        void session.clearStorageData?.().catch(()=>undefined);
         if(!window.isDestroyed())window.destroy();
         if(error)reject(error);else resolve(value as SniffedMedia);
       };
@@ -57,9 +75,11 @@ export class SniffingService {
       signal?.addEventListener('abort',abort,{once:true});
       timer=setTimeout(()=>finish(new Error('[PLAY_SNIFF_TIMEOUT] Media sniffing timed out')),timeoutMs);
       session.webRequest.onBeforeSendHeaders(REQUEST_FILTER,(details,callback)=>{
+        if(!isAllowedSniffUrl(details.url)){callback({cancel:true});return;}
         capturedHeaders.set(details.id,selectHeaders(details.requestHeaders as Record<string,string>));
         callback({requestHeaders:details.requestHeaders});
       });
+      session.webRequest.onErrorOccurred?.(REQUEST_FILTER,details=>{capturedHeaders.delete(details.id);});
       session.webRequest.onHeadersReceived(REQUEST_FILTER,(details,callback)=>{
         const captured=capturedHeaders.get(details.id)??{};
         capturedHeaders.delete(details.id);
@@ -72,7 +92,7 @@ export class SniffingService {
         }
       });
       window.webContents.once('did-fail-load',(_event,code,description)=>{if(!settled&&code!==-3)finish(new Error(`[PLAY_PARSER_FAILED] Sniff page failed: ${description}`));});
-      const extraHeaders=Object.entries(headers).map(([key,value])=>`${key}: ${value}`).join('\n');
+      const extraHeaders=Object.entries(headers).map(([key,value])=>[sanitizeHeaderToken(key),sanitizeHeaderToken(value)] as const).filter(([key,value])=>Boolean(key)&&Boolean(value)).map(([key,value])=>`${key}: ${value}`).join('\n');
       void window.loadURL(pageUrl,extraHeaders?{extraHeaders}:undefined).catch(error=>finish(error instanceof Error?error:new Error(String(error))));
     });
   }

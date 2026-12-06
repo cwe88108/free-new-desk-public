@@ -31,16 +31,16 @@ async function applyTheme(next:'light'|'dark'|'system'){
 }
 
 const commands=computed<Command[]>(()=>[
-  {id:'nav-home',group:'跳转',label:'首页',hint:'G H',keywords:'home shouye',run:()=>void router.push('/')},
-  {id:'nav-vod',group:'跳转',label:'点播',hint:'G V',keywords:'vod dianbo movie',run:()=>void router.push('/vod')},
-  {id:'nav-live',group:'跳转',label:'直播',hint:'G L',keywords:'live zhibo tv',run:()=>void router.push('/live')},
-  {id:'nav-music',group:'跳转',label:'音乐',hint:'G M',keywords:'music yinyue',run:()=>void router.push('/music')},
-  {id:'nav-player',group:'跳转',label:'播放器',hint:'G P',keywords:'player bofang',run:()=>void router.push('/player')},
-  {id:'nav-search',group:'跳转',label:'聚合搜索',hint:'G S',keywords:'search sousuo',run:()=>void router.push('/search')},
-  {id:'nav-favorites',group:'跳转',label:'收藏',hint:'G I',keywords:'favorites shoucang star',run:()=>void router.push('/favorites')},
-  {id:'nav-history',group:'跳转',label:'播放历史',hint:'G T',keywords:'history lishi clock',run:()=>void router.push('/history')},
-  {id:'nav-sources',group:'跳转',label:'来源管理',hint:'G U',keywords:'sources laiyuan import',run:()=>void router.push('/sources')},
-  {id:'nav-settings',group:'跳转',label:'设置与诊断',hint:'G D',keywords:'settings shezhi',run:()=>void router.push('/settings')},
+  {id:'nav-home',group:'跳转',label:'首页',hint:'G H',keywords:'home shouye',run:async()=>{close();await router.push('/');}},
+  {id:'nav-vod',group:'跳转',label:'点播',hint:'G V',keywords:'vod dianbo movie',run:async()=>{close();await router.push('/vod');}},
+  {id:'nav-live',group:'跳转',label:'直播',hint:'G L',keywords:'live zhibo tv',run:async()=>{close();await router.push('/live');}},
+  {id:'nav-music',group:'跳转',label:'音乐',hint:'G M',keywords:'music yinyue',run:async()=>{close();await router.push('/music');}},
+  {id:'nav-player',group:'跳转',label:'播放器',hint:'G P',keywords:'player bofang',run:async()=>{close();await router.push('/player');}},
+  {id:'nav-search',group:'跳转',label:'聚合搜索',hint:'G S',keywords:'search sousuo',run:async()=>{close();await router.push('/search');}},
+  {id:'nav-favorites',group:'跳转',label:'收藏',hint:'G I',keywords:'favorites shoucang star',run:async()=>{close();await router.push('/favorites');}},
+  {id:'nav-history',group:'跳转',label:'播放历史',hint:'G T',keywords:'history lishi clock',run:async()=>{close();await router.push('/history');}},
+  {id:'nav-sources',group:'跳转',label:'来源管理',hint:'G U',keywords:'sources laiyuan import',run:async()=>{close();await router.push('/sources');}},
+  {id:'nav-settings',group:'跳转',label:'设置与诊断',hint:'G D',keywords:'settings shezhi',run:async()=>{close();await router.push('/settings');}},
   {id:'act-find',group:'当前页动作',label:'聚焦本页搜索框',hint:'Ctrl F',keywords:'find search focus',run:()=>{if(!focusPageSearch())toast.info('本页没有搜索框','可前往点播、搜索或收藏页使用。');close();}},
   {id:'act-theme-light',group:'外观',label:'使用浅色外观',keywords:'theme light qianse yang',run:()=>applyTheme('light')},
   {id:'act-theme-dark',group:'外观',label:'使用深色外观',keywords:'theme dark anse mo',run:()=>applyTheme('dark')},
@@ -62,7 +62,8 @@ watch(open,async value=>{if(value){query.value='';cursor.value=0;await nextTick(
 
 function openPalette(){open.value=true;}
 function close(){open.value=false;}
-function onKeydown(event:KeyboardEvent){const target=event.target as HTMLElement|null;const typing=target&&['INPUT','SELECT','TEXTAREA'].includes(target.tagName);if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();open.value?close():openPalette();return;}
+function onKeydown(event:KeyboardEvent){
+  if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();open.value?close():openPalette();return;}
   if(!open.value)return;
   if(event.key==='Escape'){event.preventDefault();close();return;}
   if(event.key==='ArrowDown'){event.preventDefault();cursor.value=Math.min(flatList.value.length-1,cursor.value+1);scrollCursor();return;}
@@ -70,13 +71,13 @@ function onKeydown(event:KeyboardEvent){const target=event.target as HTMLElement
   if(event.key==='Enter'){event.preventDefault();const item=flatList.value[cursor.value];if(item)void runCommand(item);}}
 function scrollCursor(){void nextTick(()=>{listEl.value?.querySelector('.cmd-item.cursor')?.scrollIntoView({block:'nearest'});});}
 async function runCommand(item:Command){try{await item.run();}catch(value){toast.error('命令执行失败',value instanceof Error?value.message:String(value));}}
-function onKeyupGlobal(event:KeyboardEvent){if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k')onKeydown(event);}
+function onKeyupGlobal(event:KeyboardEvent){if(((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k')||(open.value&&event.key==='Escape'))onKeydown(event);}
 
 const goRoutes:Record<string,string>={h:'/',v:'/vod',l:'/live',m:'/music',p:'/player',s:'/search',i:'/favorites',t:'/history',u:'/sources',d:'/settings'};
 let goPending=0;
 function onGlobalGoKey(event:KeyboardEvent){const target=event.target as HTMLElement|null;if(target&&['INPUT','SELECT','TEXTAREA'].includes(target.tagName))return;if(event.ctrlKey||event.metaKey||event.altKey)return;const key=event.key.toLowerCase();
   if(key==='g'&&!goPending){goPending=window.setTimeout(()=>{goPending=0;},900);return;}
-  if(goPending&&goRoutes[key]){clearTimeout(goPending);goPending=0;event.preventDefault();void router.push(goRoutes[key]!);return;}
+  if(goPending&&Object.hasOwn(goRoutes,key)){clearTimeout(goPending);goPending=0;event.preventDefault();void router.push(goRoutes[key]!);return;}
   if(goPending){clearTimeout(goPending);goPending=0;}}
 
 function highlight(label:string){const term=query.value.trim();if(!term)return label;const index=label.toLowerCase().indexOf(term.toLowerCase());if(index<0)return label;return `${label.slice(0,index)}【${label.slice(index,index+term.length)}】`;}
@@ -90,7 +91,7 @@ defineExpose({openPalette});
 <template>
   <dialog :open="open" class="cmd-palette-backdrop" @click.self="close">
     <div v-if="open" class="cmd-palette" role="dialog" aria-modal="true" aria-label="命令面板">
-      <input ref="input" v-model="query" placeholder="搜索页面、动作或设置…" aria-label="命令面板搜索" @keydown="onKeydown"/>
+      <input ref="input" v-model="query" placeholder="搜索页面、动作或设置…" aria-label="命令面板搜索" @keydown.stop="onKeydown"/>
       <div ref="listEl" class="cmd-list">
         <template v-for="[group,items] in grouped" :key="group">
           <div class="cmd-group">{{group}}</div>

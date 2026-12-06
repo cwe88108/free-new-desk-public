@@ -7,6 +7,9 @@ export interface MusicCredentials{username?:string;password?:string;}
 export interface RemoteMusicFile{url:string;relativePath:string;size?:number;modifiedAt?:string;etag?:string;}
 const DAV_TIMEOUT_MS=15_000;
 const MAX_DAV_XML_BYTES=8*1024*1024;
+const MAX_WEBDAV_DIRS=2_000;
+const MAX_WEBDAV_DEPTH=12;
+const MAX_BRIDGE_TARGETS=512;
 
 export function musicRequestHeaders(credentials?:MusicCredentials):Record<string,string>{if(!credentials?.username)return{};return{Authorization:`Basic ${Buffer.from(`${credentials.username}:${credentials.password??''}`,'utf8').toString('base64')}`};}
 function xmlDecode(value:string):string{return value.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&');}
@@ -27,11 +30,11 @@ async function fetchDav(url:string,init:RequestInit,signal:AbortSignal):Promise<
 }
 
 export async function scanWebDav(rootValue:string,credentials:MusicCredentials|undefined,signal:AbortSignal,maxFiles:number,accept:(relativePath:string)=>boolean):Promise<RemoteMusicFile[]>{
-  const root=new URL(rootValue);if(root.protocol!=='http:'&&root.protocol!=='https:')throw new Error('WebDAV 地址必须使用 http:// 或 https://');if(!root.pathname.endsWith('/'))root.pathname+='/';const pending=[root],seen=new Set<string>(),files:RemoteMusicFile[]=[];
-  while(pending.length&&files.length<maxFiles){if(signal.aborted)throw signal.reason;const directory=pending.shift();if(!directory)break;const key=directory.toString();if(seen.has(key))continue;seen.add(key);
+  const root=new URL(rootValue);if(root.protocol!=='http:'&&root.protocol!=='https:')throw new Error('WebDAV 地址必须使用 http:// 或 https://');if(!root.pathname.endsWith('/'))root.pathname+='/';const pending:Array<{url:URL;depth:number}>=[{url:root,depth:0}],seen=new Set<string>(),files:RemoteMusicFile[]=[];
+  while(pending.length&&files.length<maxFiles&&seen.size<MAX_WEBDAV_DIRS){if(signal.aborted)throw signal.reason;const item=pending.shift();if(!item)break;const directory=item.url,key=directory.toString();if(seen.has(key))continue;seen.add(key);
     const response=await fetchDav(directory.toString(),{method:'PROPFIND',headers:{Depth:'1','Content-Type':'application/xml; charset=utf-8',...musicRequestHeaders(credentials)},body:'<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/></d:prop></d:propfind>'},signal);
     if(response.status===401||response.status===403)throw new Error('WebDAV 身份验证失败');if(!response.ok&&response.status!==207)throw new Error(`WebDAV PROPFIND 失败：HTTP ${response.status}`);
-    for(const block of responseBlocks(response.text)){const href=tag(block,'href');if(!href)continue;const url=safeRemoteUrl(root,href);if(!url||url.toString()===directory.toString())continue;const relative=relativeRemotePath(root,url);if(!relative)continue;const collection=/<[^>]*:?collection(?:\s[^>]*)?\s*\/>/i.test(block)||/<[^>]*:?collection(?:\s[^>]*)?>/i.test(block);if(collection){if(!url.pathname.endsWith('/'))url.pathname+='/';if(!seen.has(url.toString()))pending.push(url);continue;}if(!accept(relative))continue;const size=Number(tag(block,'getcontentlength')),modified=tag(block,'getlastmodified'),etag=tag(block,'getetag');files.push({url:url.toString(),relativePath:relative,...(Number.isFinite(size)&&size>=0?{size}:{}),...(modified&&Number.isFinite(Date.parse(modified))?{modifiedAt:new Date(modified).toISOString()}:{}),...(etag?{etag}:{})});if(files.length>=maxFiles)break;}
+    for(const block of responseBlocks(response.text)){const href=tag(block,'href');if(!href)continue;const url=safeRemoteUrl(root,href);if(!url||url.toString()===directory.toString())continue;const relative=relativeRemotePath(root,url);if(!relative)continue;const collection=/<[^>]*:?collection(?:\s[^>]*)?\s*\/>/i.test(block)||/<[^>]*:?collection(?:\s[^>]*)?>/i.test(block);if(collection){if(!url.pathname.endsWith('/'))url.pathname+='/';if(item.depth+1<=MAX_WEBDAV_DEPTH&&seen.size+pending.length<MAX_WEBDAV_DIRS&&!seen.has(url.toString()))pending.push({url,depth:item.depth+1});continue;}if(!accept(relative))continue;const size=Number(tag(block,'getcontentlength')),modified=tag(block,'getlastmodified'),etag=tag(block,'getetag');files.push({url:url.toString(),relativePath:relative,...(Number.isFinite(size)&&size>=0?{size}:{}),...(modified&&Number.isFinite(Date.parse(modified))?{modifiedAt:new Date(modified).toISOString()}:{}),...(etag?{etag}:{})});if(files.length>=maxFiles)break;}
   }
   return files;
 }
@@ -40,7 +43,7 @@ export async function scanWebDav(rootValue:string,credentials:MusicCredentials|u
 type BridgeTarget={url:string;headers:Record<string,string>;expiresAt:number};
 export class WebDavRangeBridge{
   #server:Server|undefined;#port=0;#starting:Promise<void>|undefined;readonly #targets=new Map<string,BridgeTarget>();
-  async urlFor(url:string,credentials?:MusicCredentials):Promise<string>{const remote=new URL(url);if(remote.protocol!=='http:'&&remote.protocol!=='https:')throw new Error('WebDAV 播放地址无效');await this.#ensureStarted();this.#prune();const token=randomUUID().replaceAll('-','');this.#targets.set(token,{url:remote.toString(),headers:musicRequestHeaders(credentials),expiresAt:Date.now()+6*60*60_000});return`http://127.0.0.1:${this.#port}/music/${token}`;}
+  async urlFor(url:string,credentials?:MusicCredentials):Promise<string>{const remote=new URL(url);if(remote.protocol!=='http:'&&remote.protocol!=='https:')throw new Error('WebDAV 播放地址无效');await this.#ensureStarted();this.#prune();if(this.#targets.size>=MAX_BRIDGE_TARGETS){const oldest=this.#targets.keys().next().value as string|undefined;if(oldest)this.#targets.delete(oldest);}const token=randomUUID().replaceAll('-','');this.#targets.set(token,{url:remote.toString(),headers:musicRequestHeaders(credentials),expiresAt:Date.now()+6*60*60_000});return`http://127.0.0.1:${this.#port}/music/${token}`;}
   async close():Promise<void>{if(this.#starting)await this.#starting;this.#targets.clear();const server=this.#server;this.#server=undefined;this.#port=0;if(server)await new Promise<void>(resolve=>server.close(()=>resolve()));}
   #prune():void{const now=Date.now();for(const[token,target]of this.#targets)if(target.expiresAt<=now)this.#targets.delete(token);}
   async #ensureStarted():Promise<void>{if(this.#starting)return this.#starting;if(this.#server&&this.#port)return;this.#starting=this.#start();try{await this.#starting;}finally{this.#starting=undefined;}}
