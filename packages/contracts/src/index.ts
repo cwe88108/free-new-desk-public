@@ -2,13 +2,20 @@ import { z } from 'zod';
 
 export const SourceKindSchema=z.enum(['T0_XML','T1_JSON','T4_EXT','T3_JS','T3_XYQ','T3_XBPQ','T4_CATVOD','DRIVE_ALIST','T3_JAR','T3_PY','PLUGIN']);
 export type SourceKind=z.infer<typeof SourceKindSchema>;
-export const SourceConfigSchema=z.object({id:z.string().min(1),name:z.string().min(1).max(80),kind:SourceKindSchema,endpoint:z.string().min(1),enabled:z.boolean(),trust:z.enum(['A','B']),ext:z.string().optional(),jar:z.string().optional(),headers:z.record(z.string(),z.string()).optional(),searchable:z.boolean().optional(),categories:z.array(z.string()).optional(),playUrl:z.string().optional(),playerType:z.number().int().optional(),configShell:z.string().optional(),configRevision:z.string().optional(),type4Dialect:z.string().optional(),importGroupId:z.string().optional(),sourceLabel:z.string().optional(),importedAt:z.string().optional()});
+export const SourceConfigSchema=z.object({id:z.string().min(1),name:z.string().min(1).max(80),kind:SourceKindSchema,endpoint:z.string().min(1),enabled:z.boolean(),trust:z.enum(['A','B']),ext:z.string().optional(),jar:z.string().optional(),headers:z.record(z.string(),z.string()).optional(),searchable:z.boolean().optional(),categories:z.array(z.string()).optional(),playUrl:z.string().optional(),playerType:z.number().int().optional(),configShell:z.string().optional(),configRevision:z.string().optional(),type4Dialect:z.string().optional(),importGroupId:z.string().optional(),sourceLabel:z.string().optional(),importedAt:z.string().optional(),sortOrder:z.number().int().optional()});
 export type SourceConfig=z.infer<typeof SourceConfigSchema>;
 export const SourceSummarySchema=SourceConfigSchema.pick({id:true,name:true,kind:true,enabled:true,trust:true,searchable:true});
 export type SourceSummary=z.infer<typeof SourceSummarySchema>;
 
-export const VideoCardSchema=z.object({id:z.string(),name:z.string(),poster:z.string().optional(),remark:z.string().optional(),rating:z.string().optional()});
+export const VideoCardSchema=z.object({id:z.string(),name:z.string(),poster:z.string().optional(),remark:z.string().optional(),rating:z.string().optional(),action:z.string().optional()});
 export type VideoCard=z.infer<typeof VideoCardSchema>;
+export interface CompanionDialogItem{nodeId:string;title:string;subtitle?:string;enabled?:boolean;}
+export interface CompanionDialogInput{nodeId:string;hint?:string;text:string;multiline?:boolean;password?:boolean;}
+export interface CompanionDialogToggle{nodeId:string;label:string;checked:boolean;enabled?:boolean;}
+export interface CompanionDialogButton{nodeId:string;text:string;role:'positive'|'negative'|'neutral'|'normal';enabled?:boolean;}
+export interface CompanionDialogImage{dataUrl:string;width?:number;height?:number;}
+export interface CompanionDialogSnapshot{open:boolean;title:string;subtitle?:string;texts:string[];items:CompanionDialogItem[];inputs:CompanionDialogInput[];toggles:CompanionDialogToggle[];buttons:CompanionDialogButton[];images?:CompanionDialogImage[];}
+export interface SourceActionResult{data:string;dialog?:CompanionDialogSnapshot;needsForeground?:boolean;}
 export interface SourceCategory{id:string;name:string;parentId?:string;}
 export interface SourceFilterOption{label:string;value:string;}
 export interface SourceFilter{key:string;name:string;options:SourceFilterOption[];}
@@ -32,7 +39,7 @@ export interface ExecutableArtifact{location:string;sha256:string;size:number;ro
 export interface ExecutableReview{sourceId:string;name:string;kind:SourceKind;revision:string;configDigest:string;digest:string;artifacts:ExecutableArtifact[];preparedAt:string;}
 export interface ExecutableApproval{schema:1;sourceId:string;revision:string;configDigest:string;digest:string;approvedAt:string;}
 export interface ExecutableTrustStatus{sourceId:string;required:boolean;approved:boolean;approvedAt?:string;digest?:string;reviewReady?:boolean;}
-export interface SourceAdapter{init(ctx:SourceContext,signal?:AbortSignal):Promise<void>;getHome(signal?:AbortSignal):Promise<HomeResult>;getCategory(categoryId:string,page:number,filters?:Record<string,string>,signal?:AbortSignal):Promise<CategoryResult>;getDetail(ids:string[],signal?:AbortSignal):Promise<DetailResult>;search(keyword:string,page?:number,signal?:AbortSignal):Promise<SearchResult>;getPlay(flag:string,id:string,signal?:AbortSignal):Promise<PlayResult>;getPlayV2?(flag:string,id:string,signal?:AbortSignal):Promise<PlaybackDescriptorV2>;destroy():Promise<void>;}
+export interface SourceAdapter{init(ctx:SourceContext,signal?:AbortSignal):Promise<void>;getHome(signal?:AbortSignal):Promise<HomeResult>;getCategory(categoryId:string,page:number,filters?:Record<string,string>,signal?:AbortSignal):Promise<CategoryResult>;getDetail(ids:string[],signal?:AbortSignal):Promise<DetailResult>;search(keyword:string,page?:number,signal?:AbortSignal):Promise<SearchResult>;getPlay(flag:string,id:string,signal?:AbortSignal):Promise<PlayResult>;getPlayV2?(flag:string,id:string,signal?:AbortSignal):Promise<PlaybackDescriptorV2>;runAction?(action:string,signal?:AbortSignal):Promise<SourceActionResult>;destroy():Promise<void>;}
 export type SourceFailureStage='import'|'runtime'|'request'|'detail'|'resolve'|'proxy'|'player'|'invoke';
 export type SourceFailureCategory='compatibility'|'network'|'auth'|'upstream'|'cancelled'|'resource'|'player';
 export type SourceSuggestedAction='retry'|'login'|'change-line'|'select-profile'|'replay'|'open-diagnostics';

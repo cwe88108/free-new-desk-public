@@ -18,6 +18,50 @@ function mediaPlaylist(type:string,url:string):boolean{return/mpegurl/i.test(typ
 const enc=(value:string)=>Buffer.from(value,'utf8').toString('base64url');
 const dec=(value:string)=>Buffer.from(value,'base64url').toString('utf8');
 const HLS_MAX_BYTES=8*1024*1024,SUBTITLE_MAX_BYTES=16*1024*1024,HLS_REWRITE_MAX_BYTES=32*1024*1024;
+const IMAGE_DEFAULT_UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+export function parseTvboxImageUrl(raw:string):{url:string;headers:Record<string,string>}{
+  let text=String(raw??'').trim();
+  if(text.startsWith('//'))text='https:'+text;
+  const parsedHeaders:Record<string,string>={};
+  const atIndex=text.search(/@(?:Headers|Referer|User-Agent|Cookie)=/i);
+  if(atIndex>0){
+    const suffix=text.slice(atIndex);
+    text=text.slice(0,atIndex).trim();
+    const parts=suffix.split(/@(?=(?:Headers|Referer|User-Agent|Cookie)=)/i).filter(Boolean);
+    for(const part of parts){
+      const eq=part.indexOf('=');
+      if(eq<=0)continue;
+      const k=part.slice(0,eq).trim().toLowerCase();
+      const v=part.slice(eq+1).trim();
+      if(k==='headers'&&v.startsWith('{')){
+        try{
+          const obj=JSON.parse(v) as Record<string,unknown>;
+          for(const [hk,hv] of Object.entries(obj)){
+            if(typeof hv==='string'&&hv&&!forbiddenProxyHeaders.has(hk.toLowerCase())&&!/[\r\n]/.test(hk)&&!/[\r\n]/.test(hv))parsedHeaders[hk]=hv;
+          }
+        }catch{/* ignore malformed json */}
+      }else if(k==='referer'&&v)parsedHeaders['Referer']=v;
+      else if(k==='user-agent'&&v)parsedHeaders['User-Agent']=v;
+      else if(k==='cookie'&&v)parsedHeaders['Cookie']=v;
+    }
+  }
+  return{url:text,headers:parsedHeaders};
+}
+function defaultImageHeadersFor(target:string,existing:Record<string,string>):Record<string,string>{
+  const out:Record<string,string>={...existing};
+  const has=(name:string)=>Object.keys(out).some(k=>k.toLowerCase()===name);
+  if(!has('user-agent'))out['User-Agent']=IMAGE_DEFAULT_UA;
+  if(!has('accept'))out['Accept']='image/avif,image/webp,image/apng,image/*,*/*;q=0.8';
+  if(!has('referer')){
+    try{
+      const host=new URL(target).hostname.toLowerCase();
+      if(host.endsWith('doubanio.com')||host.endsWith('douban.com'))out['Referer']='https://www.douban.com/';
+      else if(host.endsWith('hdslb.com')||host.endsWith('bilivideo.com'))out['Referer']='https://www.bilibili.com/';
+      else if(host.endsWith('sinaimg.cn'))out['Referer']='https://weibo.com/';
+    }catch{/* ignore */}
+  }
+  return out;
+}
 const crossOriginHeaders=new Set(['user-agent','accept','accept-language','range','if-range','if-none-match','if-modified-since']);
 function scopedHeaders(headers:Record<string,string>,from:string,to:string):Record<string,string>{
   if(new URL(from).origin===new URL(to).origin)return{...headers};
@@ -57,6 +101,13 @@ export class ProxyService{
   subtitleUrl(target:string,headers:Record<string,string>={}):string{
     if(!this.#baseUrl)throw new Error('Proxy is not running');const h=Object.keys(headers).length?`&h=${encodeURIComponent(enc(JSON.stringify(headers)))}`:'';
     return`${this.#baseUrl}/subtitle?u=${encodeURIComponent(target)}${h}`;
+  }
+  imageUrl(rawTarget:string,extraHeaders:Record<string,string>={}):string{
+    if(!this.#baseUrl)throw new Error('Proxy is not running');
+    const parsed=parseTvboxImageUrl(rawTarget);
+    const merged={...parsed.headers,...extraHeaders};
+    const h=Object.keys(merged).length?`&h=${encodeURIComponent(enc(JSON.stringify(merged)))}`:'';
+    return`${this.#baseUrl}/image?t=${encodeURIComponent(this.#token)}&u=${encodeURIComponent(parsed.url)}${h}`;
   }
   stop():Promise<void>{const server=this.#server;this.#server=undefined;this.#baseUrl='';this.#token='';if(!server)return Promise.resolve();server.closeAllConnections?.();return new Promise(resolve=>server.close(()=>resolve()));}
   #rewriteManifest(body:string,target:string,headers:Record<string,string>):string{
@@ -106,14 +157,28 @@ export class ProxyService{
     const abort=()=>{if(!completed&&!controller.signal.aborted)controller.abort(new DOMException('Proxy client disconnected','AbortError'));};
     request.once('aborted',abort);response.once('close',()=>{if(!response.writableEnded)abort();});
     try{
-      if(!tokenMatches(request.headers.authorization,`Bearer ${this.#token}`)){response.writeHead(401,{'content-type':'text/plain'});response.end('Unauthorized');return;}
       const incoming=new URL(request.url??'/',this.#baseUrl||'http://127.0.0.1');
-      if(incoming.pathname!=='/proxy'&&incoming.pathname!=='/subtitle'){response.writeHead(404);response.end();return;}
+      const isImage=incoming.pathname==='/image';
+      const authorized=isImage
+        ? (tokenMatches(incoming.searchParams.get('t')??undefined,this.#token)||tokenMatches(request.headers.authorization,`Bearer ${this.#token}`))
+        : tokenMatches(request.headers.authorization,`Bearer ${this.#token}`);
+      if(!authorized){response.writeHead(401,{'content-type':'text/plain'});response.end('Unauthorized');return;}
+      if(incoming.pathname!=='/proxy'&&incoming.pathname!=='/subtitle'&&!isImage){response.writeHead(404);response.end();return;}
       const target=incoming.searchParams.get('u');if(!target||!/^https?:\/\//i.test(target)){response.writeHead(400);response.end('Invalid target');return;}
-      const forwarded={...headersFrom(incoming),...requestHeaders(request)};
-      upstreamTimer=setTimeout(()=>controller.abort(new DOMException('Proxy upstream request timeout','TimeoutError')),20_000);
+      const forwarded=isImage?defaultImageHeadersFor(target,headersFrom(incoming)):{...headersFrom(incoming),...requestHeaders(request)};
+      upstreamTimer=setTimeout(()=>controller.abort(new DOMException('Proxy upstream request timeout','TimeoutError')),isImage?12_000:20_000);
       const fetched=await this.#fetch(target,forwarded,method,controller.signal),upstream=fetched.response;
       const type=upstream.headers.get('content-type')??'application/octet-stream';
+      if(isImage){
+        clearTimeout(upstreamTimer);upstreamTimer=undefined;
+        const imgHeaders:Record<string,string>={'content-type':type,'cache-control':upstream.ok?'public, max-age=86400':'no-store'};
+        const len=upstream.headers.get('content-length');if(len)imgHeaders['content-length']=len;
+        response.writeHead(upstream.status,imgHeaders);
+        if(method!=='HEAD'&&upstream.body){
+          for await(const chunk of upstream.body as AsyncIterable<Uint8Array>){if(!response.write(chunk))await once(response,'drain',{signal:controller.signal});}
+        }
+        response.end();completed=true;return;
+      }
       if(method==='HEAD'){await upstream.body?.cancel();response.writeHead(upstream.status,responseHeaders(upstream,type,true));response.end();completed=true;return;}
       if(incoming.pathname==='/subtitle'){
         const text=await readTextBody(upstream,controller.signal,SUBTITLE_MAX_BYTES);const body=/\.srt(?:\?|$)/i.test(fetched.url)||/subrip/i.test(type)?srtToVtt(text):text;

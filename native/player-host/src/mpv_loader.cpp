@@ -110,6 +110,10 @@ bool MpvLoader::initialize(const std::filesystem::path& dllPath,std::string& err
   setOption(handle_,"keep-open","yes");
   setOption(handle_,"cache","yes");
   setOption(handle_,"demuxer-max-bytes","512MiB");
+  // Allow extensionless or disguised HLS segments (e.g. /play/ts/<hex> or .png/.jpg) and cap dead-node stalls.
+  setOption(handle_,"demuxer-lavf-o","allowed_extensions=ALL,http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+  setOption(handle_,"hls-bitrate","max");
+  setOption(handle_,"network-timeout","15");
   setOption(handle_,"target-colorspace-hint","yes");
   setOption(handle_,"input-default-bindings","yes");
   setOption(handle_,"input-cursor","yes");

@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-Write-Host '=== Free New Desk V1.8.0 Route A (Tauri 2 + WebView2 + Trimmed Node Sidecar) Build ==='
+Write-Host '=== Free New Desk V1.7.0 Route A (Tauri 2 + WebView2 + Trimmed Node Sidecar) Build ==='
 
 # 1. Verify Rust / Cargo toolchain
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -31,10 +31,6 @@ if (-not (Test-Path 'assets\app-icon.ico')) {
   npm run prepare:icons
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-if (-not (Test-Path 'third_party\mpv\win-x64\libmpv-2.dll')) {
-  npm run prepare:mpv
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
 node -e "const fs=require('fs'),tls=require('tls');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/player-public-roots.pem',tls.rootCertificates.join('\n')+'\n');"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 npm run build
@@ -50,6 +46,12 @@ $nodeExe = (Get-Command node).Source
 Copy-Item -Force $nodeExe (Join-Path $sidecarDir 'node.exe')
 Copy-Item -Force (Join-Path $root 'scripts\route-a-sidecar.mjs') (Join-Path $sidecarDir 'sidecar-entry.mjs')
 Copy-Item -Recurse -Force (Join-Path $root '.packaging\runtime-node-modules') (Join-Path $sidecarDir 'node_modules')
+if (-not (Test-Path (Join-Path $root '.packaging\companion\Free-New-Desk-Companion.apk'))) {
+  if (Test-Path (Join-Path $root 'scripts\build-android-companion.mjs')) {
+    node (Join-Path $root 'scripts\build-android-companion.mjs')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  }
+}
 
 # 5. Build Tauri 2 installer
 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'

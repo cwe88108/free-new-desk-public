@@ -37,7 +37,30 @@ public final class CompanionSafetyTest {
         try { leaseRevocation(); } catch (Exception | AssertionError error) { System.err.println("FAIL lease revocation: " + error); failures++; }
         try { repeatedStart(); } catch (Exception | AssertionError error) { System.err.println("FAIL repeated Start: " + error); failures++; }
         try { stoppedStart(); } catch (Exception | AssertionError error) { System.err.println("FAIL stopped Start: " + error); failures++; }
+        try { jarExtractorTests(); } catch (Exception | AssertionError error) { System.err.println("FAIL jar extractor: " + error); failures++; }
         if (failures > 0) throw new AssertionError(failures + " companion safety test group(s) failed");
+    }
+
+    private static void jarExtractorTests() throws Exception {
+        java.io.ByteArrayOutputStream zipBuf = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(zipBuf)) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("classes.dex"));
+            zos.write("dex-demo".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+        }
+        byte[] realZip = zipBuf.toByteArray();
+        byte[] pngPrefix = new byte[]{(byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02, 0x03};
+        byte[] disguised = new byte[pngPrefix.length + realZip.length];
+        System.arraycopy(pngPrefix, 0, disguised, 0, pngPrefix.length);
+        System.arraycopy(realZip, 0, disguised, pngPrefix.length, realZip.length);
+        String md5 = JarArchiveExtractor.md5Hex(disguised);
+        byte[] stripped = JarArchiveExtractor.extractZipPayload(disguised, md5);
+        check(stripped.length == realZip.length && stripped[0] == 0x50 && stripped[1] == 0x4b, "disguised PNG prefix must be stripped cleanly");
+        boolean mismatchRejected = false;
+        try { JarArchiveExtractor.extractZipPayload(disguised, "00000000000000000000000000000000"); }
+        catch (IOException expected) { mismatchRejected = true; }
+        check(mismatchRejected, "MD5 mismatch must be rejected");
+        System.out.println("PASS disguised PNG/JPG JAR extraction and MD5 verification");
     }
 
     private static void leaseRevocation() throws Exception {

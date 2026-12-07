@@ -15,7 +15,7 @@ function run(name, args) {
   if (result.status !== 0) throw new Error(`Companion helper ${name} exited with ${result.status}; see the test failure above.`);
 }
 try {
-  run('javac', ['-encoding', 'UTF-8', '--release', '17', '-d', output, ...['JsonLimits', 'ResourceLease', 'SerialLifecycle'].map(name => path.join(source, `${name}.java`)), tests]);
+  run('javac', ['-encoding', 'UTF-8', '--release', '17', '-d', output, ...['JsonLimits', 'ResourceLease', 'SerialLifecycle', 'JarArchiveExtractor'].map(name => path.join(source, `${name}.java`)), tests]);
   run('java', ['-cp', output, 'org.freenewdesk.companion.CompanionSafetyTest']);
 } finally {
   const cleanup=path.resolve(output),tempRoot=path.resolve(tmpdir())+path.sep;

@@ -145,6 +145,143 @@ fn decode_fnd_image_request(path: &str) -> Option<(String, String)> {
     Some((source_id, remote_url))
 }
 
+fn find_tvbox_header_marker(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    let markers = ["@headers=", "@referer=", "@user-agent=", "@cookie="];
+    markers.iter().filter_map(|m| lower.find(m)).min()
+}
+
+fn parse_tvbox_image_url(raw: &str) -> (String, HashMap<String, String>) {
+    let mut text = raw.trim().to_string();
+    if text.starts_with("//") {
+        text = format!("https:{text}");
+    }
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let Some(first_idx) = find_tvbox_header_marker(&text) else {
+        return (text, headers);
+    };
+    let clean_url = text[..first_idx].trim().to_string();
+    let mut rest = &text[first_idx..];
+    while !rest.is_empty() {
+        let after_at = rest.strip_prefix('@').unwrap_or(rest);
+        let next_idx = find_tvbox_header_marker(after_at);
+        let segment = match next_idx {
+            Some(i) => &after_at[..i],
+            None => after_at,
+        };
+        if let Some(eq) = segment.find('=') {
+            let key = segment[..eq].trim().to_ascii_lowercase();
+            let val = segment[eq + 1..].trim();
+            if key == "headers" && val.starts_with('{') {
+                if let Ok(map) = serde_json::from_str::<serde_json::Map<String, Value>>(val) {
+                    for (hk, hv) in map {
+                        if let Some(sv) = hv.as_str() {
+                            if !sv.is_empty() && !hk.contains('\r') && !hk.contains('\n') && !sv.contains('\r') && !sv.contains('\n') {
+                                headers.insert(hk, sv.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if key == "referer" && !val.is_empty() {
+                headers.insert("Referer".to_string(), val.to_string());
+            } else if key == "user-agent" && !val.is_empty() {
+                headers.insert("User-Agent".to_string(), val.to_string());
+            } else if key == "cookie" && !val.is_empty() {
+                headers.insert("Cookie".to_string(), val.to_string());
+            }
+        }
+        rest = match next_idx {
+            Some(i) => &after_at[i..],
+            None => "",
+        };
+    }
+    (clean_url, headers)
+}
+
+fn extract_nested_image_url(url_str: &str) -> Option<String> {
+    let parsed = url::Url::parse(url_str).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if matches!(k.to_ascii_lowercase().as_str(), "url" | "src" | "pic" | "img") {
+            let trimmed = v.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn fetch_validated_raster(
+    client: &reqwest::Client,
+    target_url: &str,
+    custom_headers: &HashMap<String, String>,
+    referer_override: Option<Option<&str>>,
+) -> Result<(Vec<u8>, String), u16> {
+    if ssrf_proxy::validate_outbound_url(target_url, true, None).is_err() {
+        return Err(403);
+    }
+    let mut req_builder = client
+        .get(target_url)
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+    let mut has_referer = false;
+    for (k, v) in custom_headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(lower.as_str(), "host" | "content-length" | "connection" | "transfer-encoding") {
+            continue;
+        }
+        if lower == "referer" {
+            if referer_override.is_some() {
+                continue;
+            }
+            has_referer = true;
+        }
+        req_builder = req_builder.header(k.as_str(), v.as_str());
+    }
+    match referer_override {
+        Some(Some(r)) => {
+            req_builder = req_builder.header("Referer", r);
+        }
+        Some(None) => {}
+        None => {
+            if !has_referer {
+                if let Ok(parsed) = url::Url::parse(target_url) {
+                    if let Some(host) = parsed.host_str() {
+                        let lower = host.to_ascii_lowercase();
+                        if lower.ends_with("doubanio.com") || lower.ends_with("douban.com") {
+                            req_builder = req_builder.header("Referer", "https://movie.douban.com/");
+                        } else if lower.ends_with("hdslb.com") || lower.ends_with("bilivideo.com") {
+                            req_builder = req_builder.header("Referer", "https://www.bilibili.com/");
+                        } else if lower.ends_with("sinaimg.cn") {
+                            req_builder = req_builder.header("Referer", "https://weibo.com/");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let resp = req_builder.send().await.map_err(|_| 502u16)?;
+    if !resp.status().is_success() {
+        return Err(resp.status().as_u16());
+    }
+    if resp.content_length().unwrap_or(0) > 10 * 1024 * 1024 {
+        return Err(413);
+    }
+    let header_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let bytes = resp.bytes().await.map_err(|_| 502u16)?;
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err(413);
+    }
+    let Some(safe_mime) = sniff_raster_mime(&bytes, &header_ct) else {
+        return Err(415);
+    };
+    Ok((bytes.to_vec(), safe_mime))
+}
+
 #[cfg(windows)]
 fn ensure_player_child_above_webview(parent_hwnd: u64, player_pid: Option<u32>) {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
@@ -309,11 +446,26 @@ async fn dialog_confirm(
 }
 
 #[tauri::command]
-fn shell_open_path(state: State<'_, HostState>, kind: String) -> Result<Value, String> {
+fn shell_open_path(app: tauri::AppHandle, state: State<'_, HostState>, kind: String) -> Result<Value, String> {
     let target = if kind == "logs" {
         state.user_data_dir.join("logs")
     } else if kind == "temp" {
         std::env::temp_dir()
+    } else if kind == "companion" {
+        let res_comp = app
+            .path()
+            .resource_dir()
+            .ok()
+            .map(|p| p.join("companion"))
+            .filter(|p| p.exists());
+        if let Some(dir) = res_comp {
+            dir
+        } else {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("companion")))
+                .unwrap_or_else(|| state.user_data_dir.join("companion"))
+        }
     } else if let Some(ns) = kind.strip_prefix("cache:") {
         if ns.is_empty()
             || ns.len() > 64
@@ -356,8 +508,76 @@ fn shell_open_external(url: String) -> Result<bool, String> {
     Ok(true)
 }
 
+fn validate_local_config_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("配置中心地址为空或长度超限".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "配置中心地址格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("配置中心仅支持 HTTP / HTTPS 协议".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("配置中心地址不允许内嵌凭证".into());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "配置中心地址缺少主机名".to_string())?;
+    let is_local_or_lan = match host {
+        url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    if !is_local_or_lan {
+        return Err("仅允许在弹窗中打开本机或局域网私有 IP 配置中心页面".into());
+    }
+    Ok(parsed)
+}
+
+// IMPORTANT (Windows WebView2): commands calling WebviewWindowBuilder::build() MUST be async fn
+// so they run off the main UI thread; synchronous commands deadlock WebView2 creation and freeze close events.
 #[tauri::command]
-fn app_new_window(app: tauri::AppHandle, route: String) -> Result<bool, String> {
+async fn app_open_config_web_dialog(
+    app: tauri::AppHandle,
+    url: String,
+    title: Option<String>,
+) -> Result<bool, String> {
+    let parsed = validate_local_config_url(&url)?;
+    let window_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("网页配置中心")
+        .chars()
+        .take(64)
+        .collect::<String>();
+
+    const LABEL: &str = "config-web-dialog";
+    if let Some(existing) = app.get_webview_window(LABEL) {
+        let _ = existing.set_title(&window_title);
+        if existing.navigate(parsed.clone()).is_ok() {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            return Ok(true);
+        }
+        let _ = existing.destroy();
+    }
+
+    let win = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::External(parsed))
+        .title(&window_title)
+        .inner_size(1024.0, 740.0)
+        .min_inner_size(720.0, 520.0)
+        .center()
+        .resizable(true)
+        .build()
+        .map_err(|e| format!("打开配置中心弹窗失败：{e}"))?;
+    let _ = win.set_focus();
+    Ok(true)
+}
+
+#[tauri::command]
+async fn app_new_window(app: tauri::AppHandle, route: String) -> Result<bool, String> {
     if !route.starts_with('/') || route.len() > 1024 {
         return Err("Invalid app route".into());
     }
@@ -965,10 +1185,11 @@ fn main() {
                     }
                 }
                 // 2. Proxy format: /cache/<b64url(sourceId)>/<b64url(remoteUrl)>
-                let Some((source_id, remote_url)) = decode_fnd_image_request(&raw_path) else {
+                let Some((source_id, raw_remote_url)) = decode_fnd_image_request(&raw_path) else {
                     responder.respond(respond_err(400));
                     return;
                 };
+                let (remote_url, custom_headers) = parse_tvbox_image_url(&raw_remote_url);
                 if ssrf_proxy::validate_outbound_url(&remote_url, true, None).is_err() {
                     responder.respond(respond_err(403));
                     return;
@@ -985,55 +1206,37 @@ fn main() {
                     );
                     return;
                 }
-                let mut req_builder = client.get(&remote_url).header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
-                if let Ok(parsed) = url::Url::parse(&remote_url) {
-                    if let Some(host) = parsed.host_str() {
-                        let lower = host.to_ascii_lowercase();
-                        if lower.ends_with("doubanio.com") || lower.ends_with("douban.com") {
-                            req_builder = req_builder.header("Referer", "https://movie.douban.com/");
-                        }
+                let mut result = fetch_validated_raster(&client, &remote_url, &custom_headers, None).await;
+                if result.is_err() {
+                    if let Some(nested) = extract_nested_image_url(&remote_url) {
+                        result = fetch_validated_raster(&client, &nested, &custom_headers, None).await;
                     }
                 }
-                let Ok(resp) = req_builder.send().await else {
-                    responder.respond(respond_err(502));
-                    return;
-                };
-                if !resp.status().is_success() {
-                    responder.respond(respond_err(resp.status().as_u16()));
-                    return;
+                if matches!(result, Err(403 | 418 | 404)) {
+                    let has_custom_ref = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("referer"));
+                    if has_custom_ref {
+                        result = fetch_validated_raster(&client, &remote_url, &custom_headers, Some(None)).await;
+                    } else if let Ok(parsed) = url::Url::parse(&remote_url) {
+                        let origin_ref = format!("{}://{}/", parsed.scheme(), parsed.host_str().unwrap_or(""));
+                        result = fetch_validated_raster(&client, &remote_url, &custom_headers, Some(Some(origin_ref.as_str()))).await;
+                    }
                 }
-                if resp.content_length().unwrap_or(0) > 10 * 1024 * 1024 {
-                    responder.respond(respond_err(413));
-                    return;
+                match result {
+                    Ok((vec_bytes, safe_mime)) => {
+                        let _ = images.put(&cache_key, vec_bytes.clone(), &safe_mime);
+                        responder.respond(
+                            tauri::http::Response::builder()
+                                .status(200)
+                                .header("content-type", safe_mime)
+                                .header("cache-control", "public, max-age=86400")
+                                .body(vec_bytes)
+                                .unwrap_or_else(|_| respond_err(500)),
+                        );
+                    }
+                    Err(code) => {
+                        responder.respond(respond_err(code));
+                    }
                 }
-                let header_ct = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let Ok(bytes) = resp.bytes().await else {
-                    responder.respond(respond_err(502));
-                    return;
-                };
-                if bytes.len() > 10 * 1024 * 1024 {
-                    responder.respond(respond_err(413));
-                    return;
-                }
-                let Some(safe_mime) = sniff_raster_mime(&bytes, &header_ct) else {
-                    responder.respond(respond_err(415));
-                    return;
-                };
-                let vec_bytes = bytes.to_vec();
-                let _ = images.put(&cache_key, vec_bytes.clone(), &safe_mime);
-                responder.respond(
-                    tauri::http::Response::builder()
-                        .status(200)
-                        .header("content-type", safe_mime)
-                        .header("cache-control", "public, max-age=86400")
-                        .body(vec_bytes)
-                        .unwrap_or_else(|_| respond_err(500)),
-                );
             });
         })
         .on_window_event(|window, event| {
@@ -1056,6 +1259,7 @@ fn main() {
             dialog_confirm,
             shell_open_path,
             shell_open_external,
+            app_open_config_web_dialog,
             app_new_window,
             playback_screenshot,
             app_get_info,
@@ -1089,6 +1293,38 @@ mod tests {
         assert!(ssrf_proxy::validate_outbound_url("http://[::ffff:7f00:1]/x", true, None).is_err());
         assert!(ssrf_proxy::validate_outbound_url("http://[64:ff9b::127.0.0.1]/x", true, None).is_err());
         assert!(ssrf_proxy::validate_outbound_url("https://example.com/ok", true, None).is_ok());
+    }
+
+    #[test]
+    fn tvbox_image_url_parses_headers_and_referer_suffixes() {
+        let (u1, h1) = parse_tvbox_image_url(
+            "https://img3.doubanio.com/p1.jpg@Headers={\"Referer\":\"https://www.douban.com\",\"User-Agent\":\"UA1\"}",
+        );
+        assert_eq!(u1, "https://img3.doubanio.com/p1.jpg");
+        assert_eq!(h1.get("Referer").map(String::as_str), Some("https://www.douban.com"));
+        assert_eq!(h1.get("User-Agent").map(String::as_str), Some("UA1"));
+
+        let (u2, h2) = parse_tvbox_image_url(
+            "https://www.wogg.net/db.php?url=https://img1.doubanio.com/p2.jpg@Referer=https://movie.douban.com/@User-Agent=Chrome/140",
+        );
+        assert_eq!(u2, "https://www.wogg.net/db.php?url=https://img1.doubanio.com/p2.jpg");
+        assert_eq!(h2.get("Referer").map(String::as_str), Some("https://movie.douban.com/"));
+        assert_eq!(h2.get("User-Agent").map(String::as_str), Some("Chrome/140"));
+        assert_eq!(
+            extract_nested_image_url(&u2).as_deref(),
+            Some("https://img1.doubanio.com/p2.jpg")
+        );
+    }
+
+    #[test]
+    fn local_config_dialog_allows_lan_and_blocks_public_urls() {
+        assert!(validate_local_config_url("http://192.168.1.100:19988/config").is_ok());
+        assert!(validate_local_config_url("http://192.168.1.100:18765/proxy?do=pan&action=config").is_ok());
+        assert!(validate_local_config_url("http://127.0.0.1:19988/config").is_ok());
+        assert!(validate_local_config_url("http://10.0.0.8:9978/proxy?do=pan").is_ok());
+        assert!(validate_local_config_url("https://example.com/config").is_err());
+        assert!(validate_local_config_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_local_config_url("http://user:pass@192.168.1.100:19988/config").is_err());
     }
 
     #[test]

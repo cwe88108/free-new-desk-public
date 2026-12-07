@@ -6,7 +6,7 @@ Free New Desk 是一款面向 **Windows 11 x64** 的 TVBox / FongMi 风格桌面
 
 **软件不内置、不推荐任何第三方影视源。** 首次打开没有影视内容，需要自行添加合法来源；体验本地音乐不需要影视配置。
 
-**当前版本 V1.8.0（底层架构全面重构 · 轻量高速版）** · [下载安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/Free-New-Desk-Setup-1.8.0-x64.exe) · [校验清单](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/SHA256SUMS-PUBLIC.txt) · [问题反馈](https://github.com/cwe88108/free-new-desk-public/issues)
+**当前版本 V1.8.1（全模块四季 UI 焕新 · Android 伴侣生态升级 · 4K 源海报与分页修复）** · [下载安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.1/Free-New-Desk-Setup-1.8.1-x64.exe) · [Android 伴侣 APK](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.1/Free-New-Desk-Companion-1.8.1.apk) · [校验清单](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.1/SHA256SUMS-PUBLIC.txt) · [问题反馈](https://github.com/cwe88108/free-new-desk-public/issues)
 
 TVBox/FongMi-style media player for Windows 11 x64, rebuilt in V1.8.0 on a lightweight **Tauri 2 (Rust) + WebView2 + C++ PlayerHost (libmpv)** architecture for faster startup, lower memory usage, and responsive concurrent operations. No third-party video sources are included; bring your own authorized configuration.
 
@@ -16,7 +16,7 @@ V1.8.0 对桌面端底层宿主、进程通信与并发调度链路进行了全�
 
 | 维度 | V1.7.0 传统架构 | V1.8.0 重构架构 | 实际收益 |
 | --- | --- | --- | --- |
-| **桌面宿主层** | Electron（内置独立 Chromium） | **Tauri 2 (Rust) + Windows 11 原生 WebView2** | 安装包体积由 ~143.9 MiB 降至 **57.64 MiB（缩减约 60%）**，冷启动更快、常驻内存更低 |
+| **桌面宿主层** | Electron（内置独立 Chromium） | **Tauri 2 (Rust) + Windows 11 原生 WebView2** | 安装包体积由 ~143.9 MiB 降至 **61.96 MiB（含内置 Android 伴侣 APK，缩减约 57%）**，冷启动更快、常驻内存更低 |
 | **侧进程通信** | 串行请求阻塞读写 | **Rust 全双工异步多路复用 NDJSON 路由 + 冷启动后台预热** | 消除大配置/高负载下的界面卡顿与「正在读取导入源」假死，来源页与多模块并发读写毫秒级响应 |
 | **播放器同步** | 高频 IPC 轮询 | **独立 C++ `PlayerHost` + 4 KiB SeqLock 共享内存 + 命名管道协同** | 进度采样与歌词时间轴同步零阻塞，切台、切集、拖拽与窗口缩放更跟手 |
 | **海报与图片加载** | 渲染端直连受防盗链/CORS 限制 | **Rust 原生异步 `fnd-image` 代理（L1 内存 + L2 磁盘双层缓存）** | 异步连接池并发拉取、自动处理防盗链 Referer，海报墙滚动流畅、二次访问即时命中 |
@@ -39,11 +39,12 @@ V1.8.0 对桌面端底层宿主、进程通信与并发调度链路进行了全�
 
 ## 下载与安装
 
-| 你想怎么用 | 下载 V1.8.0 |
+| 你想怎么用 | 下载 V1.8.1 |
 | --- | --- |
-| 正常安装，创建桌面与开始菜单快捷方式（Tauri 2 + WebView2 轻量架构，约 57.6 MiB） | [Windows x64 安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/Free-New-Desk-Setup-1.8.0-x64.exe) |
-| 核对下载文件 | [SHA256 校验值](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/SHA256SUMS-PUBLIC.txt) |
-| 查看本次安装包对应的构建输入 | [源码快照](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.0/Free-New-Desk-Source-1.8.0-public.zip) |
+| 正常安装，创建桌面与开始菜单快捷方式（Tauri 2 + WebView2 轻量架构，内置伴侣 APK） | [Windows x64 安装版](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.1/Free-New-Desk-Setup-1.8.1-x64.exe) |
+| 搭配 Android 手机 / 电视盒子运行 DEX/JAR 点播源（秋庭鎏金单主题 + 宣纸鎏金羽翼图标） | [Android 伴侣 APK](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.1/Free-New-Desk-Companion-1.8.1.apk) |
+| 核对下载文件 | [SHA256 校验值](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.1/SHA256SUMS-PUBLIC.txt) |
+| 查看本次安装包对应的构建输入 | [源码快照](https://github.com/cwe88108/free-new-desk-public/releases/download/v1.8.1/Free-New-Desk-Source-1.8.1-public.zip) |
 
 - **系统：** 主要开发与实测环境是 Windows 11 x64；Windows 10 x64 的完整兼容性尚未验证。
 - **运行环境：** 发行包自带 libmpv 与 WebView2 引导组件，无需另装 VLC / FFmpeg；只有使用纯 JVM JAR 来源时才需另备 Java 17+。
@@ -94,20 +95,23 @@ V1.8.0 对桌面端底层宿主、进程通信与并发调度链路进行了全�
 
 开发者不提供、推荐、背书或担保任何第三方来源，其可用性、内容和使用条件由来源提供者决定。软件按**“原样”**提供，不提供任何明示或暗示担保；兼容性与测试通过情况不构成内容或服务保证。
 
-## V1.8.0 完整更新内容
+## V1.8.1 完整更新内容
 
-### 底层重构与性能响应提升
-- **Tauri 2 (Rust) + WebView2 轻量架构**：以 Rust 原生宿主替代内置 Chromium 壳层，联动精简 Node 侧进程与独立 C++ `PlayerHost` + LGPL `libmpv`，安装包缩减至 **57.64 MiB**，冷启动与窗口响应明显加快。
-- **全双工多路复用通信与启动预热**：Rust 侧进程路由器全面升级为非阻塞并发多路复用，应用启动时后台自动预热运行时，彻底消除大配置导入与并发切换时的读取卡顿。
-- **4 KiB 共享内存采样与异步图片代理**：播放器通过 SeqLock 共享内存提供低开销状态采样；内置 Rust `fnd-image` 异步缓存代理，显著提升海报墙、台标加载速度并解决防盗链裂图。
-- **高并发搜索与即时取消**：重构点播与直播搜索并发调度，支持真实中断过期搜索任务，大幅改善搜索响应速度。
+### 一、全模块四季 UI 焕新与交互体验升级
+- **春夏秋冬四套完整主题底图**：补齐春山新雨与秋庭鎏金侧栏左下角及页头艺术氛围底图，优化导航柔边遮罩与磨砂底色可读性。
+- **全 10 大桌面模块精致重构**：
+  - **来源管理与设置诊断**：精简页头层级、新增 4 列 KPI 概览与一行式快捷导入条、瘦身 6 列来源表与弹出菜单、按需滑出审计抽屉；设置页改顶部 6 胶囊锚点导航，优化 Android 伴侣与 Java 黄金双卡及运行环境版本抽屉。
+  - **首页 / 点播 / 直播 / 播放器**：首页采用四季意境页头与续播横幅 + 5 列直达选集收藏墙；点播页收敛为两行顶控 + 按需滑出详情抽屉，无详情时 6 列全宽海报墙；直播页恢复顶栏与断流自动换线开关、5 列单行不折行测速表；播放器合并一体化双行播控底座与双 Tab 队列/轨控侧栏。
+  - **音乐 / 聚合搜索 / 收藏 / 历史**：音乐页消除双层标签冲突并新增无损音质徽标与浮岛 Dock；聚合搜索区分最近搜索与热门建议并按需滑出详情抽屉；收藏与历史移除冗余空栏改规范时间线表与轻量操作菜单。
+- **Android 伴侣端「秋庭鎏金」单主题与新图标**：零第三方依赖纯原生重构伴侣主界面，新增状态遥测格、Wi-Fi/ADB 就地复制、重置令牌二次确认弹窗与悬浮窗权限引导，换装「宣纸鎏金羽翼」全密度 App 图标。
 
-### 功能补齐与问题修复
-- **原生系统体验**：接入 Windows 原生置顶文件/目录/保存对话框（`rfd`）、Windows 系统托盘图标与快捷导航右键菜单、性能指标持久化与诊断 ZIP 导出。
-- **网络音乐与歌词升级**：支持 WebDAV / SMB NAS 网络音乐库与 Windows DPAPI 凭据加密存储；修复本地无损音频打包站广告水印拦截歌词的问题，升级 **LRCLIB + 网易云双源打分同步歌词**，并修复正在播放界面切歌竞态与布局裁剪。
-- **播放与直播增强**：新增两阶段受控点播网页视频流嗅探兜底、直播 10 秒卡顿看门狗自动切线与重连、自然播完互斥连播认领；修复 `<br>` 换行型直播源解析及直播 16:9 预览窗比例缩放溢出问题；修复历史表旧版迁移导致的播放记录未写入问题。
+### 二、Android 伴侣协同、4K 海报与分页能力修复
+- **伴侣远程配置中心与扫码登录**：支持桌面端弹窗直接操作伴侣端爬虫配置菜单、表单与二维码展示，扫码登录完成后自动轮询刷新状态；新增本地配置中心安全弹窗。
+- **接口原序保留与伴侣全源聚合搜索**：保留导入配置的原始子源排序（无排序时智能排序），修正伴侣模式下 `T3_JAR` 子源兼容检查与多源并发聚合搜索。
+- **4K 海报防盗链与自适应铺满修复**：升级 Rust 原生 `fnd-image` 协议支持解析 TVBox `@Headers` / `@Referer` / `@User-Agent` / `@Cookie` 后缀、中转图床自动解包回退与 Referer 自适应重试；统一修复海报 `object-fit: cover` 自适应铺满。
+- **点播分类「加载更多」与分页修复**：修复未返回 `pagecount` 或返回极大占位总页数的爬虫被锁死在首页的问题，恢复并增强列表底部「加载更多资源（追加下一页）」与「上一页 / 下一页」双模式翻页。
 
-[查看 V1.8.0 发行说明](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.8.0) · [查看历史版本](https://github.com/cwe88108/free-new-desk-public/releases)
+[查看 V1.8.1 发行说明](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.8.1) · [查看 V1.8.0 发行说明](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.8.0) · [查看历史版本](https://github.com/cwe88108/free-new-desk-public/releases)
 
 ## 开发与构建
 
@@ -122,7 +126,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-tauri-route-a.
 npm run package:win
 ```
 
-构建产物位于 `dist/releases`。更多步骤见 [开发说明](docs/README-dev.md)（其中部分版本介绍为历史内容）。发行源码快照对应安装包的构建输入。构建清单与校验文件见 [V1.8.0 Release](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.8.0)。
+构建产物位于 `dist/releases`。更多步骤见 [开发说明](docs/README-dev.md)（其中部分版本介绍为历史内容）。发行源码快照对应安装包的构建输入。构建清单与校验文件见 [V1.8.1 Release](https://github.com/cwe88108/free-new-desk-public/releases/tag/v1.8.1)。
 
 ## 第三方与许可
 

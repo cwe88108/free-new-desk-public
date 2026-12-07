@@ -35,7 +35,7 @@ test('parses pipe-suffixed IPTV headers without polluting playback URL',()=>{
   assert.equal(channel.headers?.Referer,'https://ref.example/');
 });
 
-test('parses HTML <br>-delimited TVBox txt playlists',()=>{
+test('parses HTML <br>-delimited TVBox txt playlists such as fanmingming txt converters',()=>{
   const groups=parseLivePlaylist('央视频道,#genre#<br>CCTV1,http://[2409:8087:8:21::18]:6610/live/1.m3u8?a=1&amp;b=2<br/>CCTV2,http://example.com/2.m3u8');
   assert.equal(groups.length,1);
   assert.equal(groups[0].name,'央视频道');

@@ -1,6 +1,6 @@
 [package]
 name = "free-new-desk-tauri"
-version = "1.8.0"
+version = "1.8.1"
 description = "Free New Desk Windows 11 x64 Tauri 2 Host (Route A -> Route B)"
 authors = ["Free New Desk contributors"]
 edition = "2021"

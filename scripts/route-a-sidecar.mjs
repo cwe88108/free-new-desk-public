@@ -6,7 +6,14 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { DataService } from '@free-new-desk/data-service';
-import { SourceEngine } from '@free-new-desk/source-engine';
+import {
+  SourceEngine,
+  companionDialogClick,
+  companionDialogDismiss,
+  companionDialogSnapshot,
+  companionDialogSubmit,
+  probeAndroidCompanion
+} from '@free-new-desk/source-engine';
 import {
   executableConfigDigest,
   prepareExecutableReview,
@@ -667,6 +674,95 @@ function logEvent(level, category, message, details = {}) {
   void appendFile(appLogFile, line, 'utf8').catch(() => undefined);
 }
 
+function readAndroidCompanionConfig() {
+  const enabled = data.getSetting('androidCompanion.enabled') === 'true';
+  const endpoint = (data.getSetting('androidCompanion.endpoint') || 'http://127.0.0.1:18765').trim();
+  const token = (data.getSetting('androidCompanion.token') || '').trim();
+  return { enabled, endpoint, token };
+}
+
+function isCompanionActive() {
+  const c = readAndroidCompanionConfig();
+  return Boolean(c.enabled && c.endpoint && c.token);
+}
+
+async function findAdbCommand() {
+  const candidates = [
+    process.env.ANDROID_HOME ? path.join(process.env.ANDROID_HOME, 'platform-tools', 'adb.exe') : '',
+    process.env.ANDROID_SDK_ROOT ? path.join(process.env.ANDROID_SDK_ROOT, 'platform-tools', 'adb.exe') : '',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools', 'adb.exe') : '',
+    'adb'
+  ].filter(Boolean);
+  for (const cmd of candidates) {
+    if (cmd === 'adb') {
+      const ok = await runProcessCapture(cmd, ['version'], 4_000).then(r => r.code === 0).catch(() => false);
+      if (ok) return cmd;
+    } else {
+      const exists = await stat(cmd).then(s => s.isFile()).catch(() => false);
+      if (exists) return cmd;
+    }
+  }
+  return '';
+}
+
+function runProcessCapture(command, args, timeoutMs = 20_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let done = false;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(new Error(`${path.basename(command)} 执行超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+    child.stdout.on('data', chunk => { if (stdout.length < 65_536) stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { if (stderr.length < 65_536) stderr += chunk.toString('utf8'); });
+    child.on('error', err => finish(err));
+    child.on('close', code => finish(undefined, { code: code ?? -1, stdout, stderr }));
+  });
+}
+
+async function listAdbDevices(adbCmd) {
+  if (!adbCmd) return [];
+  const res = await runProcessCapture(adbCmd, ['devices', '-l'], 8_000).catch(() => ({ code: -1, stdout: '', stderr: '' }));
+  if (res.code !== 0) return [];
+  const out = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('List of devices') || trimmed.startsWith('*')) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 2) continue;
+    const modelMatch = /model:([^\s]+)/.exec(trimmed);
+    out.push({
+      serial: parts[0],
+      state: parts[1],
+      ...(modelMatch?.[1] ? { model: modelMatch[1].replace(/_/g, ' ') } : {})
+    });
+  }
+  return out;
+}
+
+async function findCompanionApkPath() {
+  const resDir = process.env.FND_RESOURCE_DIR || path.resolve(import.meta.dirname, '..');
+  const candidates = [
+    path.join(resDir, 'companion', 'Free-New-Desk-Companion.apk'),
+    path.resolve(import.meta.dirname, '..', 'dist', 'releases', 'Free-New-Desk-Companion-1.8.0.apk'),
+    path.resolve(import.meta.dirname, '..', '.packaging', 'companion', 'Free-New-Desk-Companion.apk')
+  ];
+  for (const p of candidates) {
+    const ok = await stat(p).then(s => s.isFile() && s.size > 1024).catch(() => false);
+    if (ok) return p;
+  }
+  return candidates[0];
+}
+
 async function ensureProxy() {
   if (!proxyStarted) {
     proxyInfo = await proxy.start();
@@ -675,10 +771,30 @@ async function ensureProxy() {
       proxyBaseUrl: proxyInfo.baseUrl,
       proxyToken: proxyInfo.token,
       engineStoreDir,
-      executableTrustStoreDir: approvalDir
+      executableTrustStoreDir: approvalDir,
+      androidCompanion: readAndroidCompanionConfig()
     });
   }
   return proxyInfo;
+}
+
+async function rewritePosterValue(raw) {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  return trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+}
+
+async function rewriteItemsPosters(items) {
+  if (!Array.isArray(items) || !items.length) return items;
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || typeof item.poster !== 'string') continue;
+    const raw = item.poster.trim();
+    if (raw.startsWith('//')) {
+      item.poster = `https:${raw}`;
+    }
+  }
+  return items;
 }
 
 async function syncSources() {
@@ -687,6 +803,9 @@ async function syncSources() {
 }
 
 await syncSources();
+if (isCompanionActive()) {
+  data.clearStaleCompanionHealth();
+}
 logEvent('info', 'sidecar', 'Route A sidecar initialized', { dbVersion: data.getDatabaseVersion() });
 
 function objectOf(value) {
@@ -741,7 +860,7 @@ function persistCompatibility(result, source, audit) {
     compatibilityStage: result.stage,
     retryable: result.retryable,
     ...(result.compatible
-      ? { lastSuccess: result.checkedAt, message: '兼容' }
+      ? { lastSuccess: result.checkedAt, message: result.reason || '兼容' }
       : { lastFailure: result.checkedAt, failureReason: result.reason ?? '兼容性检查失败', message: result.reason ?? '兼容性检查失败' }),
     ...(audit ? { audit } : {})
   }, source);
@@ -775,10 +894,43 @@ async function loadLiveGroups(sourceId, force = false) {
   return groups;
 }
 
+function summarizeAuditCompatibility(source, audit) {
+  const durationMs = audit.stages.reduce((sum, stage) => sum + stage.durationMs, 0);
+  const failed = audit.stages.find(stage => !stage.ok);
+  const homeOk = audit.stages.find(s => s.stage === 'home')?.ok === true;
+  const catOk = audit.stages.find(s => s.stage === 'category')?.ok === true;
+  const passedCount = audit.stages.filter(s => s.ok && !s.message?.startsWith('SKIPPED:')).length;
+  const companionUsable = Boolean(
+    !audit.ok &&
+    source.kind === 'T3_JAR' &&
+    isCompanionActive() &&
+    homeOk &&
+    (catOk || passedCount >= 2)
+  );
+  const compatible = audit.ok || companionUsable;
+  const reason = audit.ok
+    ? (audit.notice ?? (source.kind === 'T3_JAR' && isCompanionActive() ? '已通过 Android 伴侣验证可用' : ''))
+    : companionUsable
+      ? `Android 伴侣已兼容浏览（${passedCount}/5 项通过；${failed?.message ?? '部分功能依赖网盘配置或源站限制'}）`
+      : (failed?.message ?? '来源没有完成五阶段调用链');
+  const stage = compatible ? 'normalize' : compatibilityStage(reason, failed?.stage);
+  return {
+    sourceId: source.id,
+    sourceName: source.name,
+    sourceType: 'vod',
+    compatible,
+    stage,
+    retryable: compatible ? false : compatibilityRetryable(stage, reason),
+    checkedAt: audit.checkedAt,
+    durationMs,
+    ...(reason ? { reason } : {})
+  };
+}
+
 async function checkPointCompatibility(source) {
   const started = performance.now();
   const checkedAt = new Date().toISOString();
-  if (source.kind === 'T3_JAR' && source.jar && !isDoubanJarSource(source)) {
+  if (source.kind === 'T3_JAR' && source.jar && !isDoubanJarSource(source) && !isCompanionActive()) {
     const probed = await preflightJarRuntime(source.jar);
     if (probed && probed.plan.runtime === 'android') {
       const code = probed.inspection.kind === 'DEX' ? 'SRC_JAR_DEX_UNSUPPORTED' : 'SRC_JAR_NEEDS_ANDROID';
@@ -789,19 +941,22 @@ async function checkPointCompatibility(source) {
         sourceType: 'vod',
         compatible: false,
         stage: 'runtime',
-        retryable: false,
+        retryable: true,
         checkedAt,
         durationMs: Math.round(performance.now() - started),
-        reason: `[${code}] unsupported-runtime: android (${probed.plan.level}; ${reqs})。该 JAR 为 Android DEX 爬虫，Windows 桌面端无法直接运行 Android 框架/WebView；请导入 CMS JSON / Type4 / JS(Drpy) / 纯 JVM JAR 或 IPTV 直播源。`
+        reason: `[${code}] 需要 Android Companion 伴侣运行 (${probed.plan.level}; ${reqs})。请前往「设置 → Android Companion」连接手机或模拟器伴侣端后重试，或改用 CMS JSON / Type4 / JS(Drpy) 源。`
       };
       persistCompatibility(result, source);
       return result;
     }
   }
   if (!source.enabled) {
+    const companionReadyJar = source.kind === 'T3_JAR' && isCompanionActive();
     const reason = isDoubanJarSource(source)
       ? '来源当前已停用；启用后将自动安全回退到内置豆瓣源（浏览/搜索/详情/预告片）。'
-      : '来源当前已停用，启用后可重试兼容性检查。外部代码还需在来源页面审核并批准该版本。';
+      : companionReadyJar
+        ? 'Android 伴侣已连接，该 JAR 来源支持通过伴侣运行；启用后即可使用并完成兼容性检测。'
+        : '来源当前已停用，启用后可重试兼容性检查。外部代码还需在来源页面审核并批准该版本。';
     const result = {
       sourceId: source.id,
       sourceName: source.name,
@@ -818,21 +973,7 @@ async function checkPointCompatibility(source) {
   }
   try {
     const audit = await engine.audit(source.id);
-    const durationMs = audit.stages.reduce((sum, stage) => sum + stage.durationMs, 0);
-    const failed = audit.stages.find(stage => !stage.ok);
-    const reason = failed?.message ?? (audit.ok ? '' : '来源没有完成五阶段调用链');
-    const stage = audit.ok ? 'normalize' : compatibilityStage(reason, failed?.stage);
-    const result = {
-      sourceId: source.id,
-      sourceName: source.name,
-      sourceType: 'vod',
-      compatible: audit.ok,
-      stage,
-      retryable: audit.ok ? false : compatibilityRetryable(stage, reason),
-      checkedAt: audit.checkedAt,
-      durationMs,
-      ...(reason ? { reason } : {})
-    };
+    const result = summarizeAuditCompatibility(source, audit);
     persistCompatibility(result, source, audit);
     return result;
   } catch (error) {
@@ -894,7 +1035,8 @@ async function checkLiveCompatibility(source) {
 }
 
 async function checkImportCompatibility(sources, liveSources, maxDurationMs = 15_000) {
-  const deadline = Date.now() + Math.max(2_000, maxDurationMs);
+  const budgetMs = Math.max(2_000, maxDurationMs);
+  const deadline = Date.now() + budgetMs;
   const tasks = [
     ...liveSources.map(source => () => checkLiveCompatibility(source)),
     ...sources.map(source => () => checkPointCompatibility(source))
@@ -905,11 +1047,57 @@ async function checkImportCompatibility(sources, liveSources, maxDurationMs = 15
     while (cursor < tasks.length && Date.now() < deadline) {
       const idx = cursor++;
       const task = tasks[idx];
-      if (task) output[idx] = await task();
+      if (task) {
+        try {
+          output[idx] = await task();
+        } catch { /* individual check failure is non-fatal */ }
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(6, Math.max(1, tasks.length)) }, worker));
+  const work = Promise.all(Array.from({ length: Math.min(6, Math.max(1, tasks.length)) }, worker));
+  let timer;
+  const hardTimeout = new Promise(resolve => {
+    timer = setTimeout(resolve, budgetMs);
+  });
+  await Promise.race([work, hardTimeout]);
+  clearTimeout(timer);
   return output.filter(Boolean);
+}
+
+async function fetchRemoteConfigText(requestUrl) {
+  // Most mainstream TVBox endpoints require okhttp/3.15
+  // and serve a decoy HTML page to browser UAs; try okhttp/3.15 first, then browser UA fallback.
+  const uaCandidates = ['okhttp/3.15', browserUserAgent];
+  let lastError;
+  let lastResponse;
+  for (let i = 0; i < uaCandidates.length; i += 1) {
+    const ua = uaCandidates[i];
+    try {
+      const response = await broker.request({
+        sourceId: 'config-import',
+        url: requestUrl,
+        headers: { 'User-Agent': ua, Accept: 'application/json,text/plain,*/*' },
+        timeoutMs: 15_000,
+        retries: i === 0 ? 1 : 0
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        lastError = new Error(`配置地址返回 HTTP ${response.status}`);
+        continue;
+      }
+      const text = await response.text();
+      const finalUrl = response.url || requestUrl;
+      lastResponse = { text, finalUrl };
+      const looksHtml = /^\s*<(?:!doctype|html|head|body)/i.test(text);
+      if (!looksHtml) {
+        return lastResponse;
+      }
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  if (lastResponse) return lastResponse;
+  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? '无法获取远程配置'));
 }
 
 async function importConfigInput(rawInput, context) {
@@ -929,19 +1117,9 @@ async function importConfigInput(rawInput, context) {
       configKey = value.slice(pkIndex + 4).trim();
       if (!configKey) throw new Error('[SRC_CONFIG_DECRYPT_FAIL] ;pk; 配置缺少解密 key');
     }
-    const response = await broker.request({
-      sourceId: 'config-import',
-      url: requestUrl,
-      headers: { 'User-Agent': browserUserAgent, Accept: 'application/json,text/plain,*/*' },
-      timeoutMs: 20_000,
-      retries: 2
-    });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error(`配置地址返回 HTTP ${response.status}`);
-    }
-    configText = await response.text();
-    finalUrl = response.url || requestUrl;
+    const fetched = await fetchRemoteConfigText(requestUrl);
+    configText = fetched.text;
+    finalUrl = fetched.finalUrl;
     baseUrl = finalUrl;
   }
 
@@ -977,7 +1155,7 @@ async function importConfigInput(rawInput, context) {
   // never flood the event loop or SQLite in the background after import returns.
   const pointToCheck = sources.slice(0, 40);
   const liveToCheck = liveSources.slice(0, 16);
-  const compatibility = await checkImportCompatibility(pointToCheck, liveToCheck, 12_000);
+  const compatibility = await checkImportCompatibility(pointToCheck, liveToCheck, 8_000);
   logEvent('info', 'config', 'TVBox configuration imported', {
     importGroupId: context.importGroupId,
     vodCount: sources.length,
@@ -1240,6 +1418,31 @@ async function exportDiagnosticsZip(targetZipPath) {
   }
 }
 
+async function tryWakeCompanionActivityViaAdb(endpoint) {
+  try {
+    const adbCmd = await findAdbCommand();
+    if (!adbCmd) return false;
+    let host = '';
+    try { host = new URL(endpoint).hostname; } catch { /* ignore */ }
+    let devices = (await listAdbDevices(adbCmd)).filter(d => d.state === 'device');
+    let target = devices.find(d => host && host !== '127.0.0.1' && host !== 'localhost' && d.serial.startsWith(`${host}:`));
+    if (!target && host && host !== '127.0.0.1' && host !== 'localhost') {
+      await runProcessCapture(adbCmd, ['connect', `${host}:5555`], 4_000).catch(() => undefined);
+      devices = (await listAdbDevices(adbCmd)).filter(d => d.state === 'device');
+      target = devices.find(d => d.serial.startsWith(`${host}:`));
+    }
+    if (!target && (host === '127.0.0.1' || host === 'localhost') && devices.length > 0) {
+      target = devices[0];
+    }
+    if (!target) return false;
+    await runProcessCapture(adbCmd, ['-s', target.serial, 'shell', 'appops', 'set', 'org.freenewdesk.companion', 'SYSTEM_ALERT_WINDOW', 'allow'], 4_000).catch(() => undefined);
+    const startRes = await runProcessCapture(adbCmd, ['-s', target.serial, 'shell', 'am', 'start', '-n', 'org.freenewdesk.companion/.MainActivity'], 6_000);
+    return startRes.code === 0;
+  } catch {
+    return false;
+  }
+}
+
 async function dispatch(method, rawParams) {
   const params = objectOf(rawParams);
   switch (method) {
@@ -1334,32 +1537,67 @@ async function dispatch(method, rawParams) {
     }
     case 'source:checkImportGroup': {
       const importGroupId = String(params.importGroupId ?? '').trim();
+      if (isCompanionActive()) {
+        data.clearStaleCompanionHealth();
+      }
       const sources = data.listSources().filter(s => s.importGroupId === importGroupId);
       const liveSources = data.listLiveSources().filter(s => s.importGroupId === importGroupId);
       if (sources.length + liveSources.length === 0) throw new Error('导入源不存在或已经删除');
-      return checkImportCompatibility(sources, liveSources, 45_000);
+      return checkImportCompatibility(sources, liveSources, 90_000);
     }
     case 'source:setEnabledBulk': {
       const vodIds = Array.isArray(params.vodSourceIds) ? params.vodSourceIds.map(String) : [];
       const liveIds = Array.isArray(params.liveSourceIds) ? params.liveSourceIds.map(String) : [];
       const enabled = params.enabled === true;
       const result = data.setSourcesEnabledBulk(vodIds, liveIds, enabled);
+      if (enabled && vodIds.length) {
+        data.clearStaleCompanionHealth(vodIds);
+      }
       await syncSources();
-      if (enabled && vodIds.length + liveIds.length <= 40) {
-        const vodTargets = data.listSources().filter(s => vodIds.includes(s.id));
-        const liveTargets = data.listLiveSources().filter(s => liveIds.includes(s.id));
-        await checkImportCompatibility(vodTargets, liveTargets, 10_000).catch(() => undefined);
+      if (enabled) {
+        const vodIdSet = new Set(vodIds);
+        const liveIdSet = new Set(liveIds);
+        const vodTargets = data.listSources().filter(s => vodIdSet.has(s.id)).slice(0, 24);
+        const liveTargets = data.listLiveSources().filter(s => liveIdSet.has(s.id)).slice(0, 12);
+        if (vodTargets.length + liveTargets.length > 0) {
+          await checkImportCompatibility(vodTargets, liveTargets, 8_000).catch(() => undefined);
+        }
       }
       return { requested: vodIds.length + liveIds.length, changed: result.changed, unchanged: result.unchanged, failed: [] };
     }
-    case 'source:home':
-      return engine.getHome(String(params.sourceId ?? ''));
-    case 'source:category':
-      return engine.getCategory(String(params.sourceId ?? ''), String(params.categoryId ?? ''), Number(params.page ?? 1), objectOf(params.filters));
-    case 'source:search':
-      return engine.search(String(params.sourceId ?? ''), String(params.keyword ?? ''), Number(params.page ?? 1));
-    case 'source:detail':
-      return engine.getDetail(String(params.sourceId ?? ''), Array.isArray(params.ids) ? params.ids.map(String) : []);
+    case 'source:home': {
+      const res = await engine.getHome(String(params.sourceId ?? ''));
+      await rewriteItemsPosters(res?.items);
+      return res;
+    }
+    case 'source:category': {
+      const res = await engine.getCategory(String(params.sourceId ?? ''), String(params.categoryId ?? ''), Number(params.page ?? 1), objectOf(params.filters));
+      await rewriteItemsPosters(res?.items);
+      return res;
+    }
+    case 'source:search': {
+      const res = await engine.search(String(params.sourceId ?? ''), String(params.keyword ?? ''), Number(params.page ?? 1));
+      await rewriteItemsPosters(res?.items);
+      return res;
+    }
+    case 'source:detail': {
+      const res = await engine.getDetail(String(params.sourceId ?? ''), Array.isArray(params.ids) ? params.ids.map(String) : []);
+      if (res && typeof res.poster === 'string') res.poster = await rewritePosterValue(res.poster);
+      return res;
+    }
+    case 'source:action': {
+      const sourceId = String(params.sourceId ?? '');
+      const action = String(params.action ?? '');
+      const first = await engine.runAction(sourceId, action);
+      if (first?.needsForeground && !first.dialog?.open && !first.data) {
+        const woke = await tryWakeCompanionActivityViaAdb(readAndroidCompanionConfig().endpoint);
+        if (woke) {
+          await new Promise(resolve => setTimeout(resolve, 750));
+          return engine.runAction(sourceId, action);
+        }
+      }
+      return first;
+    }
     case 'source:playV2':
       return engine.getPlayV2(String(params.sourceId ?? ''), String(params.flag ?? ''), String(params.episodeId ?? ''));
     case 'source:resolvePlay': {
@@ -1371,7 +1609,7 @@ async function dispatch(method, rawParams) {
       const baseHeaders = { ...(source?.headers ?? {}) };
       const candidates = [];
       for (const cand of desc?.candidates ?? []) {
-        const rawUrl = String(cand?.target?.url ?? '').trim();
+        const rawUrl = String(cand?.target?.url ?? cand?.target?.value ?? '').trim();
         if (!rawUrl) continue;
         const candHeaders = { ...baseHeaders, ...(cand?.headers ?? {}) };
         let finalUrl = rawUrl;
@@ -1395,16 +1633,20 @@ async function dispatch(method, rawParams) {
             }
           } catch { /* fall back to direct candidate URL */ }
         }
-        candidates.push({ url: finalUrl, headers: finalHeaders, parse: cand?.target?.kind === 'page-parse' });
+        const candIsDirectMedia = /\.(?:m3u8|mp4|m4v|flv|mpd|ts|mkv|webm|aac|m4a)(?:[?#&]|$)/i.test(finalUrl);
+        candidates.push({
+          url: finalUrl,
+          headers: finalHeaders,
+          parse: !candIsDirectMedia && (cand?.target?.kind === 'page-parse' || cand?.target?.kind === 'parser-input')
+        });
       }
       if (!candidates.length) throw new Error('片源未返回可播放地址');
       const firstUrl = candidates[0].url;
       const playUrlTpl = String(source?.playUrl ?? '').trim();
-      const looksMedia = /\.(?:m3u8|mp4|m4v|flv|mpd|ts|mkv|webm|aac|m4a)(?:[?#]|$)/i.test(firstUrl) || /^(?:rtmp|rtsp|udp):/i.test(firstUrl);
       const nonJsonPlayUrl = playUrlTpl && /^https?:\/\//i.test(playUrlTpl)
         ? (playUrlTpl.includes('{url}') ? playUrlTpl.replaceAll('{url}', encodeURIComponent(firstUrl)) : `${playUrlTpl}${encodeURIComponent(firstUrl)}`)
         : '';
-      const needsSniff = Boolean(candidates[0].parse || nonJsonPlayUrl || (!looksMedia && /^https?:\/\//i.test(firstUrl) && source?.playerType !== undefined));
+      const needsSniff = Boolean(candidates[0].parse || nonJsonPlayUrl);
       return {
         url: firstUrl,
         headers: candidates[0].headers,
@@ -1420,11 +1662,8 @@ async function dispatch(method, rawParams) {
       const source = data.listSources().find(item => item.id === sourceId);
       if (!source) throw new Error('来源不存在或已删除');
       const result = await engine.audit(sourceId);
-      const durationMs = result.stages.reduce((sum, stage) => sum + stage.durationMs, 0);
-      const failed = result.stages.find(stage => !stage.ok);
-      const reason = failed?.message ?? 'Audit failed';
-      const stage = result.ok ? 'normalize' : compatibilityStage(reason, failed?.stage);
-      persistCompatibility({ sourceId, sourceName: source.name, sourceType: 'vod', compatible: result.ok, stage, retryable: !result.ok && compatibilityRetryable(stage, reason), checkedAt: result.checkedAt, durationMs, ...(result.ok ? {} : { reason }) }, source, result);
+      const summary = summarizeAuditCompatibility(source, result);
+      persistCompatibility(summary, source, result);
       return result;
     }
     case 'source:exportAudit': {
@@ -1474,6 +1713,8 @@ async function dispatch(method, rawParams) {
         return Number.isFinite(v) && v >= 0 ? v : Number.MAX_SAFE_INTEGER;
       };
 
+      const companionActive = isCompanionActive();
+      const isConfigCenter = source => /配置中心|设置中心|设置[┆｜|·\s]*中心|fishconfig|wexconfig/i.test(`${source.name} ${source.id} ${source.endpoint}`);
       const allEnabled = data.listSources().filter(s => s.enabled && s.searchable !== false);
       let candidates;
       if (filterSourceId) {
@@ -1481,19 +1722,33 @@ async function dispatch(method, rawParams) {
       } else {
         candidates = allEnabled
           .filter(s => {
+            if (isConfigCenter(s)) return false;
+            const companionJar = companionActive && s.kind === 'T3_JAR';
             const h = healthMap.get(s.id);
-            if (h?.compatibilityStage === 'runtime') return false;
-            if (requiresExecutableApproval(s) && !isDoubanJarSource(s) && !hasApprovals) return false;
+            if (!companionJar && h?.compatibilityStage === 'runtime') return false;
+            if (!companionJar && requiresExecutableApproval(s) && !isDoubanJarSource(s) && !hasApprovals) return false;
             return true;
           })
-          .sort((a, b) => rankOf(a) - rankOf(b) || latencyOf(a) - latencyOf(b) || a.name.localeCompare(b.name, 'zh-CN'));
+          .sort((a, b) => {
+            const r = rankOf(a) - rankOf(b);
+            if (r !== 0) return r;
+            const l = latencyOf(a) - latencyOf(b);
+            if (l !== 0) return l;
+            const ao = typeof a.sortOrder === 'number' ? a.sortOrder : Number.MAX_SAFE_INTEGER;
+            const bo = typeof b.sortOrder === 'number' ? b.sortOrder : Number.MAX_SAFE_INTEGER;
+            if (ao !== bo) return ao - bo;
+            return a.name.localeCompare(b.name, 'zh-CN');
+          });
         // Prefer healthy/unchecked sources first; only fall back to known-failed if none are healthy.
         const healthyOrUnchecked = candidates.filter(s => rankOf(s) < 2);
         candidates = (healthyOrUnchecked.length > 0 ? healthyOrUnchecked : candidates).slice(0, 24);
       }
 
       const outcomes = new Array(candidates.length);
-      const deadline = Date.now() + 6_500;
+      const hasCompanionCandidates = companionActive && candidates.some(s => s.kind === 'T3_JAR');
+      const totalBudgetMs = filterSourceId ? 15_000 : (hasCompanionCandidates ? 15_000 : 8_000);
+      const perSourceMaxMs = filterSourceId ? 14_000 : (hasCompanionCandidates ? 8_000 : 4_500);
+      const deadline = Date.now() + totalBudgetMs;
       let cursor = 0;
 
       const worker = async () => {
@@ -1502,7 +1757,7 @@ async function dispatch(method, rawParams) {
           const source = candidates[idx];
           if (!source) continue;
           const started = performance.now();
-          const remaining = Math.max(1_500, Math.min(4_500, deadline - Date.now()));
+          const remaining = Math.max(1_800, Math.min(perSourceMaxMs, deadline - Date.now()));
           const perSource = new AbortController();
           const timer = setTimeout(() => perSource.abort(new DOMException('Timeout', 'TimeoutError')), remaining);
           const onOuterAbort = () => perSource.abort(controller.signal.reason);
@@ -1510,6 +1765,7 @@ async function dispatch(method, rawParams) {
           try {
             const res = await engine.search(source.id, keyword, 1, perSource.signal);
             const items = Array.isArray(res?.items) ? res.items : [];
+            await rewriteItemsPosters(items);
             outcomes[idx] = {
               sourceId: source.id,
               sourceName: source.name,
@@ -1541,7 +1797,8 @@ async function dispatch(method, rawParams) {
       };
 
       try {
-        await Promise.all(Array.from({ length: Math.min(8, Math.max(1, candidates.length)) }, worker));
+        const concurrency = hasCompanionCandidates ? 6 : 8;
+        await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, worker));
         const finalOutcomes = outcomes.filter(Boolean);
         if (!controller.signal.aborted && finalOutcomes.length > 0) {
           if (aggregateSearchCache.size >= 32) {
@@ -2078,6 +2335,118 @@ async function dispatch(method, rawParams) {
         recordPerfMetric(params.metric, params.value);
       }
       return true;
+    }
+    case 'companion:status': {
+      const cfg = readAndroidCompanionConfig();
+      const [probe, adbCmd, apkPath] = await Promise.all([
+        cfg.enabled && cfg.endpoint && cfg.token ? probeAndroidCompanion(cfg) : Promise.resolve(null),
+        findAdbCommand(),
+        findCompanionApkPath()
+      ]);
+      const adbDevices = await listAdbDevices(adbCmd);
+      const apkExists = await stat(apkPath).then(s => s.isFile()).catch(() => false);
+      return {
+        config: {
+          enabled: cfg.enabled,
+          endpoint: cfg.endpoint,
+          tokenConfigured: Boolean(cfg.token),
+          tokenPreview: cfg.token ? `${cfg.token.slice(0, 4)}…${cfg.token.slice(-4)}` : ''
+        },
+        probe,
+        adbAvailable: Boolean(adbCmd),
+        adbCommand: adbCmd,
+        adbDevices,
+        apkPath,
+        apkExists
+      };
+    }
+    case 'companion:save': {
+      const prev = readAndroidCompanionConfig();
+      const enabled = params.enabled === true;
+      const endpoint = typeof params.endpoint === 'string' && params.endpoint.trim()
+        ? params.endpoint.trim().replace(/\/+$/, '')
+        : prev.endpoint || 'http://127.0.0.1:18765';
+      const incomingToken = typeof params.token === 'string' ? params.token.trim() : '';
+      const token = params.clearToken === true ? '' : (incomingToken || prev.token);
+      if (endpoint && !/^https?:\/\//i.test(endpoint)) {
+        throw new Error('Android Companion 地址必须以 http:// 或 https:// 开头');
+      }
+      data.setSetting('androidCompanion.enabled', String(enabled));
+      data.setSetting('androidCompanion.endpoint', endpoint);
+      data.setSetting('androidCompanion.token', token);
+      const next = { enabled, endpoint, token };
+      await engine.setAndroidCompanionConfig(next);
+      const probe = enabled && endpoint && token ? await probeAndroidCompanion(next) : null;
+      let clearedHealth = 0;
+      if (enabled && probe?.ok) {
+        clearedHealth = data.clearStaleCompanionHealth();
+        const jarTargets = data.listSources().filter(s => s.enabled && s.kind === 'T3_JAR').slice(0, 12);
+        if (jarTargets.length) {
+          void checkImportCompatibility(jarTargets, [], 15_000).catch(() => undefined);
+        }
+      }
+      logEvent('info', 'companion', 'Android Companion settings updated', { enabled, endpoint, ok: probe?.ok ?? false, clearedHealth });
+      return {
+        config: {
+          enabled,
+          endpoint,
+          tokenConfigured: Boolean(token),
+          tokenPreview: token ? `${token.slice(0, 4)}…${token.slice(-4)}` : ''
+        },
+        probe,
+        clearedHealth
+      };
+    }
+    case 'companion:dialogSnapshot': {
+      const cfg = readAndroidCompanionConfig();
+      return companionDialogSnapshot(cfg);
+    }
+    case 'companion:dialogClick': {
+      const cfg = readAndroidCompanionConfig();
+      return companionDialogClick(cfg, String(params.nodeId ?? ''));
+    }
+    case 'companion:dialogSubmit': {
+      const cfg = readAndroidCompanionConfig();
+      const inputs = objectOf(params.inputs);
+      const clickNodeId = typeof params.clickNodeId === 'string' && params.clickNodeId ? params.clickNodeId : undefined;
+      return companionDialogSubmit(cfg, inputs, clickNodeId);
+    }
+    case 'companion:dialogDismiss': {
+      const cfg = readAndroidCompanionConfig();
+      return companionDialogDismiss(cfg);
+    }
+    case 'companion:adbForward': {
+      const adbCmd = await findAdbCommand();
+      if (!adbCmd) throw new Error('未检测到 adb 工具，请安装 Android Platform-Tools 或连接安卓模拟器');
+      const devices = await listAdbDevices(adbCmd);
+      const online = devices.filter(d => d.state === 'device');
+      if (!online.length) throw new Error('未检测到已授权的 USB 真机或安卓模拟器（请确认已开启 USB 调试并允许本机调试）');
+      const serial = typeof params.serial === 'string' && params.serial.trim() ? params.serial.trim() : online[0].serial;
+      const res = await runProcessCapture(adbCmd, ['-s', serial, 'forward', 'tcp:18765', 'tcp:18765'], 10_000);
+      if (res.code !== 0) throw new Error(`ADB 端口转发失败：${(res.stderr || res.stdout).trim()}`);
+      return { ok: true, serial, port: 18765, endpoint: 'http://127.0.0.1:18765', message: `已为设备 ${serial} 建立端口转发 127.0.0.1:18765 -> device:18765` };
+    }
+    case 'companion:adbInstall': {
+      const adbCmd = await findAdbCommand();
+      if (!adbCmd) throw new Error('未检测到 adb 工具，请安装 Android Platform-Tools');
+      const devices = await listAdbDevices(adbCmd);
+      const online = devices.filter(d => d.state === 'device');
+      if (!online.length) throw new Error('未检测到已授权的 Android 设备或模拟器');
+      const serial = typeof params.serial === 'string' && params.serial.trim() ? params.serial.trim() : online[0].serial;
+      const apkPath = await findCompanionApkPath();
+      const exists = await stat(apkPath).then(s => s.isFile()).catch(() => false);
+      if (!exists) throw new Error(`未找到伴侣安装包：${apkPath}`);
+      const inst = await runProcessCapture(adbCmd, ['-s', serial, 'install', '-r', apkPath], 60_000);
+      if (inst.code !== 0) throw new Error(`APK 安装失败：${(inst.stderr || inst.stdout).trim()}`);
+      await runProcessCapture(adbCmd, ['-s', serial, 'shell', 'appops', 'set', 'org.freenewdesk.companion', 'SYSTEM_ALERT_WINDOW', 'allow'], 10_000).catch(() => undefined);
+      await runProcessCapture(adbCmd, ['-s', serial, 'forward', 'tcp:18765', 'tcp:18765'], 10_000).catch(() => undefined);
+      await runProcessCapture(adbCmd, ['-s', serial, 'shell', 'am', 'start', '-n', 'org.freenewdesk.companion/.MainActivity', '--ez', 'auto_start', 'true'], 10_000).catch(() => undefined);
+      return { ok: true, serial, apkPath, message: `已安装并启动伴侣端于设备 ${serial}（已自动授权后台弹窗权限），请从设备屏幕复制配对令牌填入此处。` };
+    }
+    case 'companion:apkInfo': {
+      const apkPath = await findCompanionApkPath();
+      const apkExists = await stat(apkPath).then(s => s.isFile()).catch(() => false);
+      return { apkPath, apkDir: path.dirname(apkPath), apkExists };
     }
     case 'update:check': {
       const channel = params.channel === 'daily' ? 'daily' : 'stable';

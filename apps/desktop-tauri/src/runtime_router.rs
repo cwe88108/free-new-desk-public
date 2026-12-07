@@ -62,6 +62,8 @@ fn timeout_for_method(method: &str) -> Duration {
         | "music:updateCredentials"
         | "music:resolveSmbConflict"
         | "music:scan"
+        | "companion:adbInstall"
+        | "companion:adbForward"
         | "diagnostics:export" => Duration::from_secs(120),
         _ => Duration::from_secs(30),
     }

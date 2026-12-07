@@ -51,9 +51,10 @@ function toBase64Url(input: string): string {
 /** Rewrites external http(s) poster/logo URLs to Tauri's local `fnd-image` caching proxy so CSP and hotlink Referer rules succeed cleanly. */
 export function toFndImageUrl(raw: unknown, sourceId = 'image'): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  const value = raw.trim();
+  let value = raw.trim();
   if (!value) return undefined;
-  if (value.startsWith('http://fnd-image.localhost/') || value.startsWith('data:') || value.startsWith('blob:')) return value;
+  if (value.startsWith('//')) value = `https:${value}`;
+  if (value.startsWith('http://fnd-image.localhost/') || value.startsWith('http://127.0.0.1:') || value.startsWith('data:') || value.startsWith('blob:')) return value;
   if (value.startsWith('fnd-image://')) {
     return value.replace(/^fnd-image:\/\//i, 'http://fnd-image.localhost/');
   }
@@ -97,6 +98,147 @@ function hasHeaderKey(headers: Record<string, string>, name: string): boolean {
   return Object.keys(headers).some(k => k.toLowerCase() === lower);
 }
 
+const LOCAL_CONFIG_URL_RE = /https?:\/\/(?:localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[0-1])\.\d+\.\d+):\d{2,5}(?:\/[^\s"'<>，。；）)\]]*)?/i;
+
+/**
+ * Extracts a loopback or private LAN HTTP(S) config-center URL from plugin detail text
+ * (e.g. Wexconfig's http://192.168.x.x:19988/config or /proxy?do=pan&action=config),
+ * intentionally ignoring public external links.
+ */
+export function extractLocalConfigUrl(text: unknown): string | null {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const matched = LOCAL_CONFIG_URL_RE.exec(text)?.[0];
+  if (!matched) return null;
+  try {
+    const parsed = new URL(matched);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export interface VodEpisodeEntry {
+  flag: string;
+  id: string;
+  name: string;
+}
+
+export interface VodRouteCandidate {
+  flag: string;
+  episodeId: string;
+  episodeName: string;
+}
+
+function normalizeEpisodeLabel(name: string): string {
+  return name.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, '');
+}
+
+function extractEpisodeNumber(name: string): number | null {
+  const cleaned = name.normalize('NFKC').trim();
+  const matched = /^(?:第\s*0*(\d+)\s*[集话期回]?|ep?\s*0*(\d+)|0*(\d+))$/i.exec(cleaned);
+  const digits = matched?.[1] ?? matched?.[2] ?? matched?.[3];
+  if (!digits) return null;
+  const num = Number.parseInt(digits, 10);
+  return Number.isSafeInteger(num) ? num : null;
+}
+
+function parseVodEpisodeList(raw: unknown): VodEpisodeEntry[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is VodEpisodeEntry =>
+        Boolean(
+          item &&
+          typeof item === 'object' &&
+          typeof (item as VodEpisodeEntry).flag === 'string' &&
+          typeof (item as VodEpisodeEntry).id === 'string' &&
+          typeof (item as VodEpisodeEntry).name === 'string'
+        )
+      )
+      .map(item => ({ flag: item.flag.trim(), id: item.id.trim(), name: item.name.trim() }))
+      .filter(item => Boolean(item.flag && item.id));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Builds an ordered VOD playback route plan starting with the requested route and followed
+ * by matched same-episode candidates from alternative source flags (for automatic failover).
+ */
+export function buildVodRoutePlan(
+  request: Record<string, unknown>,
+  maxRoutes = 5
+): VodRouteCandidate[] {
+  const primary: VodRouteCandidate = {
+    flag: String(request.flag ?? '').trim(),
+    episodeId: String(request.episodeId ?? '').trim(),
+    episodeName: String(request.episodeName ?? '').trim()
+  };
+  if (request.disableAutoRouteFallback === true) return [primary];
+  const episodes = parseVodEpisodeList(request.episodeListJson);
+  if (!episodes.length) return [primary];
+
+  const primaryList = episodes.filter(item => item.flag === primary.flag);
+  let originIndex = primaryList.findIndex(item => item.id === primary.episodeId);
+  const targetNorm = normalizeEpisodeLabel(primary.episodeName);
+  const targetNum = extractEpisodeNumber(primary.episodeName);
+  if (originIndex < 0 && targetNorm) {
+    originIndex = primaryList.findIndex(item => normalizeEpisodeLabel(item.name) === targetNorm);
+  }
+
+  const seen = new Set<string>([`${primary.flag}::${primary.episodeId}`]);
+  const plan: VodRouteCandidate[] = [primary];
+  const altFlags: string[] = [];
+  for (const ep of episodes) {
+    if (ep.flag && ep.flag !== primary.flag && !altFlags.includes(ep.flag)) {
+      altFlags.push(ep.flag);
+    }
+  }
+
+  for (const altFlag of altFlags) {
+    if (plan.length >= Math.max(1, maxRoutes)) break;
+    const group = episodes.filter(item => item.flag === altFlag);
+    if (!group.length) continue;
+
+    let matched: VodEpisodeEntry | undefined;
+    if (targetNorm) {
+      matched = group.find(item => normalizeEpisodeLabel(item.name) === targetNorm);
+    }
+    if (!matched && targetNum !== null) {
+      matched = group.find(item => extractEpisodeNumber(item.name) === targetNum);
+    }
+    if (!matched && originIndex >= 0 && originIndex < group.length) {
+      matched = group[originIndex];
+    }
+    if (!matched && primaryList.length <= 1 && group.length === 1) {
+      matched = group[0];
+    }
+    if (!matched) continue;
+
+    const key = `${matched.flag}::${matched.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    plan.push({
+      flag: matched.flag,
+      episodeId: matched.id,
+      episodeName: matched.name || primary.episodeName
+    });
+  }
+
+  return plan;
+}
+
+interface LoadIntoPlayerOptions {
+  timeoutMs?: number;
+  maxUaAttempts?: number;
+  suppressFailEmit?: boolean;
+}
+
 interface ActiveLiveContext {
   sourceId: string;
   channelId: string;
@@ -129,6 +271,7 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
 
   let loadSerial = 0;
   let sessionGeneration = 0;
+  let vodPlaySerial = 0;
   let lastSampleSeq = 0;
   let lastSeekRevision = 0;
   let pauseRevision = 0;
@@ -264,8 +407,8 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
     }, 3_000);
   };
 
-  async function waitForPlayerLoad(loadId: string, expectedGen: number, expectedReqId: string): Promise<void> {
-    const deadline = Date.now() + 25_000;
+  async function waitForPlayerLoad(loadId: string, expectedGen: number, expectedReqId: string, timeoutMs = 25_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (runtimeSession.generation !== expectedGen || runtimeSession.requestId !== expectedReqId || runtimeSession.status === 'stopped') {
         throw new Error('[PLAYBACK_SUPERSEDED] 播放请求已被新的操作替代');
@@ -279,18 +422,22 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       }
       await new Promise(resolve => setTimeout(resolve, 80));
     }
-    throw new Error('播放器打开媒体超时（25s）');
+    throw new Error(`播放器打开媒体超时（${Math.max(1, Math.round(timeoutMs / 1000))}s）`);
   }
 
   async function loadIntoPlayer(
     url: string,
     profile: 'vod' | 'live' | 'music',
     headers: Record<string, string>,
-    meta: Record<string, unknown>
+    meta: Record<string, unknown>,
+    options: LoadIntoPlayerOptions = {}
   ): Promise<{ loadId: string; hostEpoch: string; requestId: string; generation: number }> {
     if (profile !== 'live') {
       activeLive = null;
       stopLiveWatchdog();
+    }
+    if (profile !== 'vod') {
+      vodPlaySerial += 1;
     }
     const isHttp = /^https?:\/\//i.test(url);
     const hasUa = hasHeaderKey(headers, 'User-Agent');
@@ -300,6 +447,9 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
     if (isHttp && !hasUa && profile !== 'music') {
       for (const ua of FALLBACK_UAS) attempts.push({ ...headers, 'User-Agent': ua });
     }
+    const effectiveAttempts = options.maxUaAttempts && options.maxUaAttempts > 0
+      ? attempts.slice(0, options.maxUaAttempts)
+      : attempts;
 
     const gen = ++sessionGeneration;
     const reqId = crypto.randomUUID();
@@ -319,6 +469,7 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       loadId: '',
       hostEpoch: '',
       historyId: undefined,
+      error: undefined,
       controlRevision: 0,
       desiredPaused: false,
       ...meta
@@ -331,8 +482,9 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
     }
 
     let lastError: unknown;
-    for (let i = 0; i < attempts.length; i++) {
-      const attemptHeaders = attempts[i] ?? {};
+    const loadTimeoutMs = options.timeoutMs ?? 25_000;
+    for (let i = 0; i < effectiveAttempts.length; i++) {
+      const attemptHeaders = effectiveAttempts[i] ?? {};
       const headerFields = buildMpvHeaderFields(attemptHeaders);
       const loadGen = ++loadSerial;
       try {
@@ -362,7 +514,7 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
           hostEpoch
         });
         emitStage('buffering', '正在缓冲媒体…');
-        await waitForPlayerLoad(loadId, gen, reqId);
+        await waitForPlayerLoad(loadId, gen, reqId, loadTimeoutMs);
         emitSession({
           generation: gen,
           requestId: reqId,
@@ -380,7 +532,7 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       }
     }
     const failMsg = lastError instanceof Error ? lastError.message : String(lastError ?? '播放失败');
-    if (runtimeSession.requestId === reqId) {
+    if (!options.suppressFailEmit && runtimeSession.requestId === reqId) {
       emitSession({ status: 'failed', error: failMsg });
       emitStage('failed', '播放失败', failMsg);
     }
@@ -408,6 +560,8 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       getInfo: () => invokeTauriCommand('app_get_info'),
       isUiSmoke: () => false,
       openRoute: (route: string) => invokeTauriCommand<boolean>('app_new_window', { route }),
+      openConfigWebDialog: (url: string, title?: string) =>
+        invokeTauriCommand<boolean>('app_open_config_web_dialog', { url, ...(title ? { title } : {}) }),
       action: (action: unknown) => {
         if (action && typeof action === 'object' && 'copy' in action) {
           const text = String((action as { copy: string }).copy ?? '');
@@ -480,6 +634,8 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
         const res = await sidecar<Record<string, unknown>>('source:detail', { sourceId, ids, force });
         return res ? rewriteCardImages(res, sourceId) : res;
       },
+      action: async (sourceId: string, action: string) =>
+        sidecar<{ data: string; dialog?: unknown }>('source:action', { sourceId, action }),
       aggregateSearch: async (keyword: string, sourceId?: string) => {
         const res = await sidecar<Array<{ sourceId: string; items?: Record<string, unknown>[] }>>('source:aggregateSearch', {
           keyword,
@@ -739,8 +895,34 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
     },
     playback: {
       play: async (request: Record<string, unknown>) => {
-        emitStage('source-resolving', '正在获取点播线路…');
-        const resolved = await sidecar<{
+        const myVodSerial = ++vodPlaySerial;
+        const isSuperseded = () =>
+          vodPlaySerial !== myVodSerial ||
+          runtimeSession.status === 'stopped' ||
+          (Boolean(runtimeSession.domain) && runtimeSession.domain !== 'vod');
+
+        const routePlan = buildVodRoutePlan(request, 5);
+        const primaryRoute = routePlan[0]!;
+        const preGen = ++sessionGeneration;
+        const preReqId = crypto.randomUUID();
+        emitSession({
+          generation: preGen,
+          sessionId: crypto.randomUUID(),
+          requestId: preReqId,
+          domain: 'vod',
+          status: 'starting',
+          loadId: '',
+          hostEpoch: '',
+          historyId: undefined,
+          error: undefined,
+          sourceId: request.sourceId,
+          videoId: request.videoId,
+          episodeId: primaryRoute.episodeId,
+          flag: primaryRoute.flag,
+          episodeName: primaryRoute.episodeName
+        });
+
+        type ResolvedPlay = {
           url: string;
           headers?: Record<string, string>;
           candidates?: Array<{ url: string; headers?: Record<string, string>; parse?: boolean }>;
@@ -748,81 +930,180 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
           sourceName?: string;
           needsSniff?: boolean;
           sniffUrl?: string;
-        }>('source:resolvePlay', request);
-
-        const candidates = resolved.candidates?.length
-          ? resolved.candidates
-          : [{ url: resolved.url, headers: resolved.headers ?? {} }];
+        };
 
         let openedUrl = '';
         let openedSession: { loadId: string; hostEpoch: string; requestId: string; generation: number } | undefined;
+        let activeRoute: VodRouteCandidate = primaryRoute;
+        let activeResolved: ResolvedPlay | undefined;
         let lastErr: unknown;
+        const routeErrors: string[] = [];
 
-        // If source explicitly requires page sniffing, try controlled sniffer first.
-        if (resolved.needsSniff && resolved.sniffUrl) {
-          try {
-            emitStage('fallback-resolving', '正在通过受控网页嗅探解析媒体流…');
-            const sniffed = await invokeTauriCommand<{ url: string; headers?: Record<string, string> }>('playback_sniff_url', {
-              url: resolved.sniffUrl,
-              headers: resolved.headers ?? {},
-              timeoutMs: 10_000
-            });
-            if (sniffed?.url) {
-              openedSession = await loadIntoPlayer(sniffed.url, 'vod', sniffed.headers ?? resolved.headers ?? {}, {
-                sourceId: request.sourceId,
-                videoId: request.videoId,
-                episodeId: request.episodeId
-              });
-              openedUrl = sniffed.url;
-            }
-          } catch (err) {
-            lastErr = err;
+        for (let routeIdx = 0; routeIdx < routePlan.length; routeIdx++) {
+          if (isSuperseded()) {
+            throw new Error('[PLAYBACK_SUPERSEDED] 播放请求已被新的操作替代');
           }
-        }
+          const route = routePlan[routeIdx]!;
+          const hasMoreRoutes = routeIdx < routePlan.length - 1;
+          const label = route.flag || `线路 ${routeIdx + 1}`;
 
-        if (!openedSession) {
-          for (const cand of candidates) {
+          if (routeIdx === 0) {
+            emitStage('source-resolving', route.flag ? `正在获取线路「${route.flag}」播放地址…` : '正在获取点播线路…');
+          } else {
+            emitStage('fallback-resolving', `当前线路不可用，正在自动切换至备用线路「${label}」…`);
+          }
+
+          let resolved: ResolvedPlay;
+          try {
+            resolved = await sidecar<ResolvedPlay>('source:resolvePlay', {
+              ...request,
+              flag: route.flag,
+              episodeId: route.episodeId,
+              episodeName: route.episodeName
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            lastErr = err;
+            routeErrors.push(`${label}: ${msg}`);
+            continue;
+          }
+          if (isSuperseded()) {
+            throw new Error('[PLAYBACK_SUPERSEDED] 播放请求已被新的操作替代');
+          }
+
+          const rawCandidates = resolved.candidates?.length
+            ? resolved.candidates
+            : [{ url: resolved.url, headers: resolved.headers ?? {} }];
+          const candidates = rawCandidates.filter(item => typeof item?.url === 'string' && item.url.trim().length > 0);
+          const hasPlayableScheme = candidates.some(item => /^(?:https?|file|rtsp|rtmp):\/\//i.test(item.url.trim()));
+          if (!hasPlayableScheme && !(resolved.needsSniff && resolved.sniffUrl)) {
+            const badMsg = `线路返回了不可直接播放的地址`;
+            lastErr = new Error(badMsg);
+            routeErrors.push(`${label}: ${badMsg}`);
+            continue;
+          }
+
+          const loadOptions: LoadIntoPlayerOptions = {
+            timeoutMs: hasMoreRoutes ? 14_000 : 25_000,
+            ...(hasMoreRoutes ? { maxUaAttempts: 1 } : {}),
+            suppressFailEmit: hasMoreRoutes
+          };
+          const routeMeta = {
+            sourceId: request.sourceId,
+            videoId: request.videoId,
+            episodeId: route.episodeId,
+            flag: route.flag,
+            episodeName: route.episodeName
+          };
+
+          // If source explicitly requires page sniffing, try controlled sniffer first.
+          if (resolved.needsSniff && resolved.sniffUrl) {
             try {
-              openedSession = await loadIntoPlayer(cand.url, 'vod', cand.headers ?? {}, {
-                sourceId: request.sourceId,
-                videoId: request.videoId,
-                episodeId: request.episodeId
+              emitStage('fallback-resolving', '正在通过受控网页嗅探解析媒体流…');
+              const sniffed = await invokeTauriCommand<{ url: string; headers?: Record<string, string> }>('playback_sniff_url', {
+                url: resolved.sniffUrl,
+                headers: resolved.headers ?? {},
+                timeoutMs: 10_000
               });
-              openedUrl = cand.url;
-              break;
+              if (isSuperseded()) {
+                throw new Error('[PLAYBACK_SUPERSEDED] 播放请求已被新的操作替代');
+              }
+              if (sniffed?.url) {
+                openedSession = await loadIntoPlayer(sniffed.url, 'vod', sniffed.headers ?? resolved.headers ?? {}, routeMeta, loadOptions);
+                openedUrl = sniffed.url;
+                activeRoute = route;
+                activeResolved = resolved;
+                break;
+              }
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               if (msg.includes('PLAYBACK_SUPERSEDED')) throw err;
               lastErr = err;
-              // Automatic fallback sniff when direct HTTP target returns HTML or mpv -17 unrecognized format.
-              if (/^https?:\/\//i.test(cand.url) && /(?:unrecognized file format|mpv\s*-17|\(-17\)|failed|403|html)/i.test(msg)) {
-                try {
-                  emitStage('fallback-resolving', '直连打开失败，正在尝试受控网页嗅探兜底…');
-                  const sniffed = await invokeTauriCommand<{ url: string; headers?: Record<string, string> }>('playback_sniff_url', {
-                    url: cand.url,
-                    headers: cand.headers ?? {},
-                    timeoutMs: 10_000
-                  });
-                  if (sniffed?.url && sniffed.url !== cand.url) {
-                    openedSession = await loadIntoPlayer(sniffed.url, 'vod', sniffed.headers ?? cand.headers ?? {}, {
-                      sourceId: request.sourceId,
-                      videoId: request.videoId,
-                      episodeId: request.episodeId
+            }
+          }
+
+          if (!openedSession) {
+            let routeLastErr = '';
+            for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+              if (isSuperseded()) {
+                throw new Error('[PLAYBACK_SUPERSEDED] 播放请求已被新的操作替代');
+              }
+              const cand = candidates[cIdx]!;
+              const candUrl = cand.url.trim();
+              if (!/^(?:https?|file|rtsp|rtmp):\/\//i.test(candUrl)) continue;
+              const candHasMore = hasMoreRoutes || cIdx < candidates.length - 1;
+              const candOptions: LoadIntoPlayerOptions = {
+                ...loadOptions,
+                suppressFailEmit: candHasMore
+              };
+              try {
+                openedSession = await loadIntoPlayer(candUrl, 'vod', cand.headers ?? {}, routeMeta, candOptions);
+                openedUrl = candUrl;
+                activeRoute = route;
+                activeResolved = resolved;
+                break;
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (msg.includes('PLAYBACK_SUPERSEDED')) throw err;
+                lastErr = err;
+                routeLastErr = msg;
+                // Automatic fallback sniff only when direct HTTP target looks like a web page/HTML rather than a broken m3u8 manifest.
+                const looksLikeM3u8 = /\.m3u8(?:$|\?)|getm3u8|\/m3u8\//i.test(candUrl);
+                if (
+                  /^https?:\/\//i.test(candUrl) &&
+                  !looksLikeM3u8 &&
+                  /(?:unrecognized file format|mpv\s*-17|\(-17\)|403|html)/i.test(msg)
+                ) {
+                  try {
+                    emitStage('fallback-resolving', '直连打开失败，正在尝试受控网页嗅探兜底…');
+                    const sniffed = await invokeTauriCommand<{ url: string; headers?: Record<string, string> }>('playback_sniff_url', {
+                      url: candUrl,
+                      headers: cand.headers ?? {},
+                      timeoutMs: 10_000
                     });
-                    openedUrl = sniffed.url;
-                    break;
+                    if (isSuperseded()) {
+                      throw new Error('[PLAYBACK_SUPERSEDED] 播放请求已被新的操作替代');
+                    }
+                    if (sniffed?.url && sniffed.url !== candUrl) {
+                      openedSession = await loadIntoPlayer(sniffed.url, 'vod', sniffed.headers ?? cand.headers ?? {}, routeMeta, candOptions);
+                      openedUrl = sniffed.url;
+                      activeRoute = route;
+                      activeResolved = resolved;
+                      break;
+                    }
+                  } catch (sniffErr) {
+                    const sniffMsg = sniffErr instanceof Error ? sniffErr.message : String(sniffErr);
+                    if (sniffMsg.includes('PLAYBACK_SUPERSEDED')) throw sniffErr;
                   }
-                } catch { /* keep original error */ }
+                }
               }
             }
+            if (openedSession) break;
+            if (routeLastErr) routeErrors.push(`${label}: ${routeLastErr}`);
           }
         }
 
-        if (!openedSession) {
-          throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? '点播媒体打开失败'));
+        if (!openedSession || !activeResolved) {
+          const baseMsg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? '点播媒体打开失败');
+          const finalMsg = routePlan.length > 1
+            ? `已自动尝试 ${routePlan.length} 条线路均播放失败（${routeErrors.slice(0, 3).join('；') || baseMsg}）`
+            : baseMsg;
+          if (!isSuperseded()) {
+            emitSession({ status: 'failed', error: finalMsg });
+            emitStage('failed', '播放失败', finalMsg);
+          }
+          throw new Error(finalMsg);
         }
 
-        for (const sub of resolved.subtitles ?? []) {
+        const switchedRoute = activeRoute.flag !== primaryRoute.flag || activeRoute.episodeId !== primaryRoute.episodeId;
+        if (switchedRoute) {
+          try {
+            localStorage.setItem('vod.nowPlaying', JSON.stringify({ videoId: String(request.videoId ?? ''), episodeId: activeRoute.episodeId }));
+          } catch { /* optional */ }
+          emitStage('playing', `已自动切换至可用线路「${activeRoute.flag}」`);
+        }
+
+        for (const sub of activeResolved.subtitles ?? []) {
           if (sub?.url && /^https?:\/\//i.test(sub.url)) {
             await invokeTauriCommand('playback_control', {
               command: { command: 'subtitle-add', value: sub.url, loadId: openedSession.loadId }
@@ -840,22 +1121,33 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
         try {
           const historyEntry = await sidecar<{ id: string }>('history:add', {
             sourceId: String(request.sourceId ?? ''),
-            sourceName: String(resolved.sourceName ?? request.sourceId ?? ''),
+            sourceName: String(activeResolved.sourceName ?? request.sourceId ?? ''),
             videoId: String(request.videoId ?? ''),
             videoName: String(request.videoName ?? ''),
-            episodeName: String(request.episodeName ?? ''),
+            episodeName: String(activeRoute.episodeName || request.episodeName || ''),
             url: openedUrl,
-            flag: String(request.flag ?? ''),
-            episodeId: String(request.episodeId ?? ''),
+            flag: String(activeRoute.flag || request.flag || ''),
+            episodeId: String(activeRoute.episodeId || request.episodeId || ''),
             ...(typeof request.poster === 'string' && request.poster ? { poster: request.poster } : {}),
             ...(episodes?.length ? { episodes } : {})
           });
           if (historyEntry?.id && runtimeSession.requestId === openedSession.requestId) {
-            emitSession({ historyId: historyEntry.id });
+            emitSession({
+              historyId: historyEntry.id,
+              flag: activeRoute.flag,
+              episodeId: activeRoute.episodeId,
+              episodeName: activeRoute.episodeName
+            });
           }
         } catch { /* non-fatal history persistence error */ }
 
-        return { ok: true, session: runtimeSession };
+        return {
+          ok: true,
+          session: runtimeSession,
+          activeFlag: activeRoute.flag,
+          activeEpisodeId: activeRoute.episodeId,
+          ...(switchedRoute ? { switchedFromFlag: primaryRoute.flag } : {})
+        };
       },
       control: async (command: Record<string, unknown>) => {
         const cmdName = String(command.command ?? '');
@@ -864,6 +1156,7 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
           payload.sessionGeneration = runtimeSession.generation;
         }
         if (cmdName === 'stop') {
+          vodPlaySerial += 1;
           delete payload.loadId;
           activeLive = null;
           stopLiveWatchdog();
@@ -1042,6 +1335,18 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
     },
     maintenance: {
       openPath: (kind: string) => invokeTauriCommand('shell_open_path', { kind })
+    },
+    companion: {
+      status: () => sidecar('companion:status'),
+      save: (input: { enabled: boolean; endpoint: string; token?: string; clearToken?: boolean }) => sidecar('companion:save', input),
+      adbForward: (serial?: string) => sidecar('companion:adbForward', serial ? { serial } : {}),
+      adbInstall: (serial?: string) => sidecar('companion:adbInstall', serial ? { serial } : {}),
+      openApkFolder: () => invokeTauriCommand('shell_open_path', { kind: 'companion' }),
+      dialogSnapshot: () => sidecar('companion:dialogSnapshot'),
+      dialogClick: (nodeId: string) => sidecar('companion:dialogClick', { nodeId }),
+      dialogSubmit: (inputs: Record<string, string>, clickNodeId?: string) =>
+        sidecar('companion:dialogSubmit', { inputs, ...(clickNodeId ? { clickNodeId } : {}) }),
+      dialogDismiss: () => sidecar('companion:dialogDismiss')
     },
     update: {
       check: (channel: 'stable' | 'daily' = 'stable') => sidecar('update:check', { channel }),
