@@ -46,7 +46,7 @@ TVBox/FongMi-style desktop media player for Windows 11 x64 built on **Tauri 2 (R
 
 对桌面端全部 **10 大功能模块** 进行了系统级重构与视觉美化，统一排版留白、卡片层次与色彩对比度，兼顾大屏浏览效率与东方审美质感：
 
-- **四季意境主题体系**：内置 **春山新雨、夏荷清荫、秋庭鎏金、冬雪映墨** 四套完整主题，补全春夏秋冬艺术氛围底图、侧栏柔边艺术插画与磨砂层可读性优化，一键随心切换。
+- **四季意境主题体系**：内置 **春山新雨、夏花流火、秋庭鎏金、凛冬初雪** 四套完整主题，补全春夏秋冬艺术氛围底图、侧栏柔边艺术插画与磨砂层可读性优化，一键随心切换。
 - **10 大桌面模块精致焕新**：
   - **首页**：四季意境页头、沉浸式续播横幅与 5 列收藏直达海报墙，打开软件即刻接续观看。
   - **点播**：顶部收敛为两行精炼筛选与分类栏，右侧详情改为**按需滑出抽屉**；收起抽屉时呈现 **6 列全宽高清海报墙**，大画幅浏览更畅快。
@@ -123,18 +123,38 @@ TVBox/FongMi-style desktop media player for Windows 11 x64 built on **Tauri 2 (R
 
 ---
 
-## 历史界面参考
+## V1.8.1 界面预览与四季主题比对
 
-以下为 **V1.4.17 早期打包版本的历史截图**（供参考主要功能分区；**V1.8.1 已对全 10 大模块完成四季意境 UI 重构美化与布局升级**，新版界面更加轻盈通透）：
+以下为 **V1.8.1 真实渲染界面**（使用全脱敏演示数据展示，无任何真实第三方影视源）：
+
+### 五大核心界面（首页 · 点播 · 直播 · 播放器 · 音乐）
+
+<p>
+  <img alt="V1.8.1 首页界面（春山新雨）" src="docs/screenshots/v1.8.1-home-spring.webp" width="100%"/>
+  <br/><em>首页（春山新雨）：四季意境页头、1 大 4 小续播横幅、5 列收藏直达墙与运行概览</em>
+</p>
 
 <table>
 <tr>
-<td width="50%"><img alt="V1.4.17 直播历史界面" src="docs/screenshots/v1.4.17-live.webp"><br/><em>直播模块（V1.4.17 历史参考）</em></td>
-<td width="50%"><img alt="V1.4.17 点播历史界面" src="docs/screenshots/v1.4.17-vod.webp"><br/><em>点播模块（V1.4.17 历史参考）</em></td>
+<td width="50%"><img alt="V1.8.1 点播界面（春山新雨）" src="docs/screenshots/v1.8.1-vod-spring.webp"><br/><em>点播（春山新雨）：两行顶控、6 列全宽 4K 海报墙与底部「加载更多资源」</em></td>
+<td width="50%"><img alt="V1.8.1 直播界面（夏花流火）" src="docs/screenshots/v1.8.1-live-summer.webp"><br/><em>直播（夏花流火）：断流自动换线、分组频道、多线路测速表与 EPG 节目单</em></td>
 </tr>
 <tr>
-<td width="50%"><img alt="V1.4.17 播放器历史界面" src="docs/screenshots/v1.4.17-player.webp"><br/><em>播放器模块（V1.4.17 历史参考）</em></td>
-<td width="50%"><img alt="V1.4.17 音乐历史界面" src="docs/screenshots/v1.4.17-music.webp"><br/><em>音乐模块（V1.4.17 历史参考）</em></td>
+<td width="50%"><img alt="V1.8.1 播放器界面（秋庭鎏金）" src="docs/screenshots/v1.8.1-player-autumn.webp"><br/><em>播放器（秋庭鎏金）：4K HEVC/d3d11va 硬解、东方意境画布、双行播控底座与播放队列</em></td>
+<td width="50%"><img alt="V1.8.1 音乐界面（凛冬初雪）" src="docs/screenshots/v1.8.1-music-winter.webp"><br/><em>音乐（凛冬初雪）：本地与 NAS SMB/WebDAV 无损曲库、同步歌词与浮岛播放 Dock</em></td>
+</tr>
+</table>
+
+### 四季意境主题同屏比对
+
+<table>
+<tr>
+<td width="50%"><img alt="春山新雨主题" src="docs/screenshots/v1.8.1-vod-spring.webp"><br/><em>春山新雨 · 柔绿宣纸质感与春叶白花侧栏插画</em></td>
+<td width="50%"><img alt="夏花流火主题" src="docs/screenshots/v1.8.1-vod-summer.webp"><br/><em>夏花流火 · 暖杏朱红撞色与繁花侧栏插画</em></td>
+</tr>
+<tr>
+<td width="50%"><img alt="秋庭鎏金主题" src="docs/screenshots/v1.8.1-vod-autumn.webp"><br/><em>秋庭鎏金 · 温润米金宣纸与银杏侧栏插画</em></td>
+<td width="50%"><img alt="凛冬初雪主题" src="docs/screenshots/v1.8.1-vod-winter.webp"><br/><em>凛冬初雪 · 极简水墨素白与雪山侧栏插画</em></td>
 </tr>
 </table>
 
