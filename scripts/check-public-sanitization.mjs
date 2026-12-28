@@ -6,8 +6,8 @@ const root=path.resolve(import.meta.dirname,'..');
 const skip=new Set(['.git','node_modules','dist','.packaging','build','coverage','target']);
 const privateRepo=['cwe88108','free-new-desk'].join('/');
 const publicRepo=privateRepo+'-public';
-const forbidden=[privateRepo,'D:'+String.raw`\\workbuddy\\free-new-desk\\free-new-desk-V1.4.16-57f0f2e`,'C:'+String.raw`\\Users\\cwe88`,'cwe8810888'+'@gmail.com','chen'+'yz'];
-const textExtensions=new Set(['.md','.mjs','.cjs','.js','.ts','.cts','.mts','.vue','.json','.yml','.yaml','.ps1','.cpp','.h','.hpp','.cmake','.txt']);
+const forbidden=[privateRepo,'D:'+String.raw`\\workbuddy\\free-new-desk\\free-new-desk-V1.4.16-57f0f2e`,'free-new-desk-'+'V1.5.6-dev','C:'+String.raw`\\Users\\cwe88`,'cwe8810888'+'@gmail.com','chen'+'yz','azai'+'1314','9280.'+'kstore.vip'];
+const textExtensions=new Set(['.md','.mjs','.cjs','.js','.ts','.cts','.mts','.vue','.json','.yml','.yaml','.ps1','.cpp','.h','.hpp','.cmake','.txt','.rs','.java','.toml','.gradle','.xml','.css','.html']);
 const violations=[];
 // These byte-pinned, already-public upstream fixtures contain crypto parser markers
 // and published demonstration keys, never deployment credentials; they are not packaged.

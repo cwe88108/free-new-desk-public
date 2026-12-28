@@ -1504,6 +1504,11 @@ async function dispatch(method, rawParams) {
       await engine.resetExecutable(sourceId);
       return true;
     }
+    case 'sidecar:syncFromDb': {
+      await syncSources();
+      await engine.setAndroidCompanionConfig(readAndroidCompanionConfig());
+      return true;
+    }
     case 'source:save': {
       data.saveSource(params);
       await syncSources();

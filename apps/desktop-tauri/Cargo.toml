@@ -1,6 +1,6 @@
 [package]
 name = "free-new-desk-tauri"
-version = "1.8.1"
+version = "2.0.0"
 description = "Free New Desk Windows 11 x64 Tauri 2 Host (Route A -> Route B)"
 authors = ["Free New Desk contributors"]
 edition = "2021"
@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net",
 rusqlite = { version = "0.32", features = ["bundled"] }
 lru = "0.12"
 sha2 = "0.10"
+sha1 = "0.10"
 base64 = "0.22"
 aes-gcm = "0.10"
 subtle = "2.6"
@@ -23,7 +24,22 @@ uuid = { version = "1", features = ["v4"] }
 url = "2"
 thiserror = "2"
 rfd = "0.15"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json"] }
+roxmltree = "0.20"
+flate2 = "1"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rquickjs = { version = "0.9", features = ["classes", "futures", "loader", "parallel"] }
+scraper = "0.22"
+lofty = "0.22"
+md-5 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ecb = { version = "0.1", features = ["alloc"] }
+rsa = { version = "0.9", features = ["sha2"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+encoding_rs = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -32,6 +48,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

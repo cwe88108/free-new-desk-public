@@ -130,6 +130,22 @@ const actionDialogTexts = computed(() => {
   return out;
 });
 
+const actionDialogConfigUrl = computed(() => {
+  const snap = actionDialog.value;
+  if (!snap) return null;
+  const fromSub = extractLocalConfigUrl(snap.subtitle) ?? extractLocalConfigUrl(snap.title);
+  if (fromSub) return fromSub;
+  for (const line of actionDialogTexts.value) {
+    const u = extractLocalConfigUrl(line);
+    if (u) return u;
+  }
+  for (const item of snap.items ?? []) {
+    const u = extractLocalConfigUrl(item.subtitle) ?? extractLocalConfigUrl(item.title);
+    if (u) return u;
+  }
+  return null;
+});
+
 async function loadCustomSourceOrder() {
   try {
     const settings = await window.desktop.settings.list();
@@ -1040,6 +1056,12 @@ async function copyConfigUrl() {
   const ok = await window.desktop.app.action({ copy: localConfigUrl.value });
   if (ok) toast.info('已复制配置中心地址');
 }
+
+async function copyActionDialogConfigUrl() {
+  if (!actionDialogConfigUrl.value) return;
+  const ok = await window.desktop.app.action({ copy: actionDialogConfigUrl.value });
+  if (ok) toast.info('已复制配置中心地址');
+}
 </script>
 
 <template>
@@ -1393,6 +1415,23 @@ async function copyConfigUrl() {
 
         <div v-if="actionDialogTexts.length" class="companion-action-texts">
           <p v-for="(line, idx) in actionDialogTexts" :key="idx">{{ line }}</p>
+        </div>
+
+        <div v-if="actionDialogConfigUrl" class="companion-action-web-row">
+          <button
+            type="button"
+            class="primary-button"
+            @click="openConfigWebDialog(actionDialogConfigUrl, actionDialog.title || actionDialogTitle || '网页配置中心')"
+          >
+            打开网页配置中心
+          </button>
+          <button
+            type="button"
+            class="secondary-button"
+            @click="copyActionDialogConfigUrl"
+          >
+            复制配置链接
+          </button>
         </div>
 
         <div v-if="actionDialog.toggles.length" class="companion-action-list">
@@ -2302,6 +2341,11 @@ async function copyConfigUrl() {
   margin: 0;
   white-space: pre-line;
   overflow-wrap: anywhere;
+}
+.companion-action-web-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .companion-action-inputs {
   display: grid;

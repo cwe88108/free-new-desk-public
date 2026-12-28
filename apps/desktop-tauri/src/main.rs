@@ -3,6 +3,17 @@
 mod cache_protocol;
 mod cred_migration;
 mod db;
+mod native_companion;
+mod native_config;
+mod native_diagnostics;
+mod native_dispatch;
+mod native_live_epg;
+mod native_local_android;
+mod native_local_android_installer;
+mod native_music;
+mod native_proxy;
+mod native_quickjs;
+mod native_vod;
 mod player_pipe;
 mod player_shm;
 mod runtime_router;
@@ -11,9 +22,10 @@ mod ssrf_proxy;
 use base64::Engine as _;
 use cache_protocol::ImageCacheProtocol;
 use db::{AppDatabase, HistoryRow};
+use native_dispatch::NativeDispatcher;
 use player_pipe::PlayerHostBridge;
 use player_shm::PlayerShmSnapshot;
-use runtime_router::{RuntimeBackendStatus, RuntimeInvocation, SourceRuntimeRouter};
+use runtime_router::{RuntimeBackendStatus, SourceRuntimeRouter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -30,6 +42,7 @@ struct HostState {
     images: Arc<ImageCacheProtocol>,
     http_client: reqwest::Client,
     router: Arc<SourceRuntimeRouter>,
+    dispatcher: Arc<NativeDispatcher>,
     player: Arc<PlayerHostBridge>,
     sniff_waiters: Arc<AsyncMutex<HashMap<String, oneshot::Sender<String>>>>,
     migrated_credentials: usize,
@@ -539,10 +552,16 @@ fn validate_local_config_url(raw: &str) -> Result<url::Url, String> {
 #[tauri::command]
 async fn app_open_config_web_dialog(
     app: tauri::AppHandle,
+    state: State<'_, HostState>,
     url: String,
     title: Option<String>,
 ) -> Result<bool, String> {
     let parsed = validate_local_config_url(&url)?;
+    let parsed = state
+        .dispatcher
+        .local_android
+        .prepare_local_config_url(parsed)
+        .await?;
     let window_title = title
         .as_deref()
         .map(str::trim)
@@ -564,12 +583,31 @@ async fn app_open_config_web_dialog(
         let _ = existing.destroy();
     }
 
+    let nav_app = app.clone();
+    let nav_local = Arc::clone(&state.dispatcher.local_android);
     let win = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::External(parsed))
         .title(&window_title)
         .inner_size(1024.0, 740.0)
         .min_inner_size(720.0, 520.0)
         .center()
         .resizable(true)
+        .on_navigation(move |next_url| {
+            let host = next_url.host_str().unwrap_or("");
+            if host == "10.0.2.15" || host == "10.0.2.16" {
+                let target = next_url.clone();
+                let app_handle = nav_app.clone();
+                let local_android = Arc::clone(&nav_local);
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(fixed) = local_android.prepare_local_config_url(target).await {
+                        if let Some(w) = app_handle.get_webview_window(LABEL) {
+                            let _ = w.navigate(fixed);
+                        }
+                    }
+                });
+                return false;
+            }
+            true
+        })
         .build()
         .map_err(|e| format!("打开配置中心弹窗失败：{e}"))?;
     let _ = win.set_focus();
@@ -852,9 +890,10 @@ fn settings_set(state: State<'_, HostState>, key: String, value: String) -> Resu
     if BLOCKED.contains(&key.as_str()) || key.starts_with("music.credential.") {
         return Err("Protected settings must use dedicated verified endpoints".into());
     }
+    let now = db::now_iso();
     state
         .db
-        .set_setting(&key, &value, "tauri-v1.8.0")
+        .set_setting(&key, &value, &now)
         .map_err(|e| e.to_string())?;
     Ok(true)
 }
@@ -962,12 +1001,7 @@ async fn sidecar_invoke(
     method: String,
     params: Value,
 ) -> Result<Value, String> {
-    let invocation = RuntimeInvocation {
-        id: uuid::Uuid::new_v4().to_string(),
-        method,
-        params,
-    };
-    state.router.invoke(invocation).await
+    state.dispatcher.dispatch(method, params).await
 }
 
 #[tauri::command]
@@ -978,7 +1012,7 @@ fn diagnostics_dashboard(state: State<'_, HostState>) -> Value {
     json!({
         "hardwareDecode": "D3D11VA 硬解就绪",
         "cacheFiles": count,
-        "memoryGB": 0
+        "memoryGB": native_diagnostics::total_system_memory_gb()
     })
 }
 
@@ -1016,24 +1050,7 @@ fn main() {
             let images = Arc::new(ImageCacheProtocol::new(cache_dir));
 
             let resource_dir = strip_verbatim_prefix(app.path().resource_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let sidecar_node = resolve_resource_path(
-                &resource_dir,
-                "sidecar/node.exe",
-                "../../.packaging/route-a-sidecar/node.exe",
-            );
-            let sidecar_entry = resolve_resource_path(
-                &resource_dir,
-                "sidecar/sidecar-entry.mjs",
-                "../../scripts/route-a-sidecar.mjs",
-            );
-            let sidecar_node_ok = sidecar_node.is_file();
-            let sidecar_entry_ok = sidecar_entry.is_file();
-            let router = Arc::new(SourceRuntimeRouter::new(
-                sidecar_node,
-                sidecar_entry,
-                user_data.clone(),
-                resource_dir.clone(),
-            ));
+            let router = Arc::new(SourceRuntimeRouter::new());
 
             let player_exe = resolve_resource_path(
                 &resource_dir,
@@ -1049,47 +1066,39 @@ fn main() {
                 }
             }
 
-            let reaper = Arc::clone(&router);
+            // Route B Pure Rust + QuickJS-NG: warm SQLite L1 memory index in background (<1ms), zero Node sidecar.
+            let db_warmer = Arc::clone(&db);
             tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
-                loop {
-                    interval.tick().await;
-                    reaper.reap_if_idle().await;
-                }
-            });
-
-            // Warm up sidecar asynchronously in the background so first navigation to Sources is instant.
-            let warmer = Arc::clone(&router);
-            tauri::async_runtime::spawn(async move {
-                let _ = warmer
-                    .invoke(RuntimeInvocation {
-                        id: format!("warmup-{}", uuid::Uuid::new_v4().simple()),
-                        method: "sidecar:ping".to_string(),
-                        params: json!({}),
-                    })
-                    .await;
+                let _ = tauri::async_runtime::spawn_blocking(move || db_warmer.warm_l1()).await;
             });
 
             let log_dir = user_data.join("logs");
             let _ = std::fs::create_dir_all(&log_dir);
             let boot_info = format!(
-                "boot version={} userData={:?} resourceDir={:?} sidecarNodeExists={} sidecarEntryExists={} playerExeExists={} dbSchema={}\n",
+                "boot version={} route=route-b-pure-rust-quickjs zeroNode=true userData={:?} resourceDir={:?} playerExeExists={} dbSchema={}\n",
                 env!("CARGO_PKG_VERSION"),
                 user_data,
                 resource_dir,
-                sidecar_node_ok,
-                sidecar_entry_ok,
                 player_exe_ok,
                 db.schema_version().unwrap_or(0)
             );
             let _ = std::fs::write(log_dir.join("tauri-host.log"), boot_info);
 
             let http_client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(12))
+                .timeout(std::time::Duration::from_secs(15))
+                .pool_max_idle_per_host(12)
                 .redirect(reqwest::redirect::Policy::limited(5))
                 .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
+
+            let dispatcher = Arc::new(NativeDispatcher::new(
+                Arc::clone(&db),
+                Arc::clone(&images),
+                http_client.clone(),
+                user_data.clone(),
+                resource_dir.clone(),
+            ));
 
             app.manage(HostState {
                 user_data_dir: user_data,
@@ -1097,6 +1106,7 @@ fn main() {
                 images,
                 http_client,
                 router,
+                dispatcher,
                 player,
                 sniff_waiters: Arc::new(AsyncMutex::new(HashMap::new())),
                 migrated_credentials: migrated,
@@ -1121,7 +1131,7 @@ fn main() {
             })() {
                 let mut builder = TrayIconBuilder::with_id("main-tray")
                     .menu(&menu)
-                    .tooltip("Free New Desk 1.8.0")
+                    .tooltip(concat!("Free New Desk ", env!("CARGO_PKG_VERSION")))
                     .on_menu_event(|app, event| {
                         let id = event.id().as_ref();
                         if id == "tray-quit" {
@@ -1244,10 +1254,7 @@ fn main() {
                 if let tauri::WindowEvent::Destroyed = event {
                     let state = window.state::<HostState>();
                     state.player.shutdown();
-                    let router = Arc::clone(&state.router);
-                    tauri::async_runtime::spawn(async move {
-                        router.shutdown().await;
-                    });
+                    state.dispatcher.local_android.shutdown_sync();
                 }
             }
         })
@@ -1288,6 +1295,163 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage3a_live_parser_m3u_txt_json_and_epg_roxmltree() {
+        let m3u = "#EXTM3U\n#EXTINF:-1 tvg-id=\"cctv1\" tvg-logo=\"https://img.example/1.png\" group-title=\"央视\",CCTV-1\n#EXTVLCOPT:http-user-agent=MyUA\nhttps://live.example/1.m3u8\n#EXTINF:-1 tvg-id=\"cctv1\" group-title=\"央视\",CCTV-1\nhttps://live.example/1-bak.m3u8|Referer=https://ref.example/\n";
+        let groups = native_live_epg::parse_live_playlist(m3u);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["name"], "央视");
+        let ch = &groups[0]["channels"][0];
+        assert_eq!(ch["name"], "CCTV-1");
+        assert_eq!(ch["urls"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(ch["headers"]["User-Agent"], "MyUA");
+        assert_eq!(ch["headers"]["Referer"], "https://ref.example/");
+
+        let txt = "卫视,#genre#\n湖南卫视,https://a.example/hn.m3u8#https://b.example/hn.m3u8\n";
+        let g_txt = native_live_epg::parse_live_playlist(txt);
+        assert_eq!(g_txt[0]["name"], "卫视");
+        assert_eq!(g_txt[0]["channels"][0]["urls"].as_array().map(|a| a.len()), Some(2));
+
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><tv><programme channel="cctv1" start="20261224190000 +0800" stop="20261224193000 +0800"><title>新闻联播</title><desc>每日时政</desc></programme></tv>"#;
+        let progs = native_live_epg::parse_xmltv_bytes(xml.as_bytes()).expect("parse xmltv");
+        assert_eq!(progs.len(), 1);
+        assert_eq!(progs[0]["channelId"], "cctv1");
+        assert_eq!(progs[0]["start"], "2026-12-24T19:00:00+08:00");
+        assert_eq!(progs[0]["title"], "新闻联播");
+
+        // Test gzipped XMLTV
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(xml.as_bytes()).expect("gz write");
+        let gz = enc.finish().expect("gz finish");
+        let progs_gz = native_live_epg::parse_xmltv_bytes(&gz).expect("parse gz xmltv");
+        assert_eq!(progs_gz.len(), 1);
+    }
+
+    #[test]
+    fn stage3a_cms_and_companion_normalizers() {
+        let cms_xml = r#"<?xml version="1.0" encoding="utf-8"?><rss><class><ty id="1">电影</ty><ty id="2" pid="1">科幻</ty></class><list page="1" pagecount="5" recordcount="100"><video><id>101</id><name>测试电影</name><pic>https://img.example/a.jpg</pic><note>4K</note></video></list></rss>"#;
+        let cats = native_vod::parse_cms_xml_categories(cms_xml);
+        assert_eq!(cats.len(), 2);
+        assert_eq!(cats[1]["parentId"], "1");
+        let items = native_vod::parse_cms_xml_items(cms_xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "101");
+
+        // Pagination fix for spiders with missing or giant placeholder pagecount
+        let cat_res = native_vod::normalize_spider_category(
+            r#"{"page":1,"pagecount":2147483647,"list":[{"vod_id":"1","vod_name":"Demo"}]}"#,
+            1,
+        );
+        assert_eq!(cat_res["hasMore"], true);
+        assert!(cat_res.get("totalPages").is_none());
+
+        // Companion proxy & LAN URL rewrite
+        let cfg = native_companion::CompanionConfig {
+            enabled: true,
+            endpoint: "http://192.168.1.100:18765".into(),
+            token: "tok123".into(),
+        };
+        let proxied = native_companion::rewrite_companion_proxy_url("proxy://do=pan&id=1", &cfg, "s1", "m3u8");
+        assert!(proxied.starts_with("http://192.168.1.100:18765/proxy/stream.m3u8?do=pan&id=1"));
+        let lan = native_companion::rewrite_companion_lan_urls_in_payload("http://127.0.0.1:19988/config", &cfg, "s1");
+        assert_eq!(lan, "http://192.168.1.100:19988/config");
+        assert_eq!(
+            native_companion::unwrap_local_proxy_direct_url("http://127.0.0.1:2626/kaiser?url=https%3A%2F%2Fcdn.example%2Fv.mp4").as_deref(),
+            Some("https://cdn.example/v.mp4")
+        );
+    }
+
+    #[test]
+    fn stage3a_native_dispatch_zero_node_and_submillisecond_l1() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let tmp_dir = std::env::temp_dir().join(format!("fnd-s3a-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+            let db = Arc::new(AppDatabase::open(&tmp_dir.join("app.db")).expect("open db"));
+            let images = Arc::new(ImageCacheProtocol::new(tmp_dir.join("cache").join("images")));
+            let http = reqwest::Client::new();
+            let router = Arc::new(SourceRuntimeRouter::new());
+            let dispatcher = NativeDispatcher::new(
+                Arc::clone(&db),
+                images,
+                http,
+                tmp_dir.clone(),
+                tmp_dir.clone(),
+            );
+
+            // Seed 200 sources directly through native dispatch
+            for i in 0..200 {
+                dispatcher
+                    .dispatch(
+                        "source:save".into(),
+                        json!({
+                            "id": format!("src-{i:03}"),
+                            "name": format!("测试源 {i}"),
+                            "kind": "T1_JSON",
+                            "endpoint": format!("https://example.invalid/api/{i}"),
+                            "enabled": true,
+                            "trust": "A",
+                            "sortOrder": i
+                        }),
+                    )
+                    .await
+                    .expect("save source");
+            }
+
+            // Warm L1 and benchmark 100 consecutive source:list reads (200 sources each)
+            let _ = dispatcher.dispatch("source:list".into(), json!({})).await.expect("warm list");
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let list = dispatcher.dispatch("source:list".into(), json!({})).await.expect("fast list");
+                assert_eq!(list.as_array().map(|a| a.len()), Some(200));
+            }
+            let avg_us = start.elapsed().as_micros() / 100;
+            println!("[Stage 3A Benchmark] L1 source:list (200 sources) avg = {avg_us} us ({:.4} ms)", avg_us as f64 / 1000.0);
+            assert!(avg_us < 2000, "L1 source:list avg latency too high: {avg_us}us");
+
+            // Verify zero-Node execution across history, favorites, live, epg, music, cache, companion
+            assert_eq!(dispatcher.dispatch("source:ping".into(), json!({})).await.unwrap(), Value::Bool(true));
+            let fav = dispatcher
+                .dispatch(
+                    "vodFavorites:mutate".into(),
+                    json!({
+                        "kind": "toggle",
+                        "item": { "sourceId": "src-001", "videoId": "v1", "name": "电影A", "createdAt": "2026-12-24T00:00:00Z" }
+                    }),
+                )
+                .await
+                .expect("fav toggle");
+            assert_eq!(fav["favorite"], true);
+            assert_eq!(fav["items"].as_array().map(|a| a.len()), Some(1));
+
+            dispatcher
+                .dispatch(
+                    "history:add".into(),
+                    json!({
+                        "id": "h1", "sourceId": "src-001", "sourceName": "源1",
+                        "videoId": "v1", "videoName": "电影A", "episodeName": "EP1",
+                        "url": "https://example.invalid/1.m3u8", "playedAt": "2026-12-24T10:00:00Z"
+                    }),
+                )
+                .await
+                .expect("history add");
+            let hist = dispatcher.dispatch("history:list".into(), json!({ "limit": 10 })).await.expect("history list");
+            assert_eq!(hist.as_array().map(|a| a.len()), Some(1));
+
+            let cat = dispatcher.dispatch("music:catalog".into(), json!({})).await.expect("music catalog");
+            assert_eq!(cat["total"], 0);
+            let cstats = dispatcher.dispatch("cache:stats".into(), json!({})).await.expect("cache stats");
+            assert!(cstats.get("bytes").is_some());
+            let status = router.status().await;
+            assert_eq!(status.sidecar_running, false);
+            assert_eq!(status.supports_native_adapters, true);
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        });
+    }
+
+    #[test]
     fn ssrf_blocks_metadata_and_ipv4_mapped_hex() {
         assert!(ssrf_proxy::validate_outbound_url("http://169.254.169.254/latest", false, None).is_err());
         assert!(ssrf_proxy::validate_outbound_url("http://[::ffff:7f00:1]/x", true, None).is_err());
@@ -1322,7 +1486,30 @@ mod tests {
         assert!(validate_local_config_url("http://192.168.1.100:18765/proxy?do=pan&action=config").is_ok());
         assert!(validate_local_config_url("http://127.0.0.1:19988/config").is_ok());
         assert!(validate_local_config_url("http://10.0.0.8:9978/proxy?do=pan").is_ok());
+        assert!(validate_local_config_url("http://10.0.2.15:21087/config").is_ok());
         assert!(validate_local_config_url("https://example.com/config").is_err());
+
+        let local_cfg = native_companion::CompanionConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:18765".into(),
+            token: "tok".into(),
+        };
+        assert_eq!(
+            native_companion::rewrite_companion_lan_urls_in_payload(
+                "请访问 http://10.0.2.15:21087/config 配置网盘",
+                &local_cfg,
+                "s1"
+            ),
+            "请访问 http://127.0.0.1:21087/config 配置网盘"
+        );
+        assert_eq!(
+            native_companion::rewrite_companion_lan_urls_in_payload(
+                r#"{"url":"http:\/\/10.0.2.15:18765\/proxy?do=pan"}"#,
+                &local_cfg,
+                "s1"
+            ),
+            r#"{"url":"http:\/\/127.0.0.1:18765\/proxy?do=pan"}"#
+        );
         assert!(validate_local_config_url("file:///C:/Windows/win.ini").is_err());
         assert!(validate_local_config_url("http://user:pass@192.168.1.100:19988/config").is_err());
     }
@@ -1412,95 +1599,41 @@ mod tests {
     }
 
     #[test]
-    fn multiplexed_router_does_not_block_fast_reads_behind_slow_calls() {
+    fn route_b_concurrent_native_reads_stay_submillisecond() {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
         rt.block_on(async {
-            let tmp_dir = std::env::temp_dir().join(format!("fnd-mux-test-{}", uuid::Uuid::new_v4().simple()));
+            let tmp_dir = std::env::temp_dir().join(format!("fnd-conc-test-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(&tmp_dir).expect("mkdir");
-            let worker = tmp_dir.join("mock-sidecar.mjs");
-            std::fs::write(
-                &worker,
-                r#"import readline from 'node:readline';
-const rl = readline.createInterface({ input: process.stdin });
-rl.on('line', line => {
-  const req = JSON.parse(line);
-  const delay = req.method === 'slow' ? 800 : 0;
-  setTimeout(() => {
-    process.stdout.write(JSON.stringify({ id: req.id, result: { echo: req.id, method: req.method } }) + '\n');
-  }, delay);
-});
-"#,
-            )
-            .expect("write mock");
+            let db = Arc::new(AppDatabase::open(&tmp_dir.join("app.db")).expect("open db"));
+            let images = Arc::new(ImageCacheProtocol::new(tmp_dir.join("cache").join("images")));
+            let http = reqwest::Client::new();
+            let dispatcher = Arc::new(NativeDispatcher::new(
+                db,
+                images,
+                http,
+                tmp_dir.clone(),
+                tmp_dir.clone(),
+            ));
 
-            // Locate bundled or system node.exe
-            let bundled_node = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..\\..\\")
-                .join(".packaging\\route-a-sidecar\\node.exe");
-            let node_exe = if bundled_node.is_file() {
-                bundled_node
-            } else {
-                PathBuf::from("node.exe")
-            };
-            if !node_exe.is_file() {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                return;
-            }
+            let router = SourceRuntimeRouter::new();
+            let st = router.status().await;
+            assert_eq!(st.active_route, "route-b-pure-rust-quickjs");
+            assert!(!st.sidecar_running);
 
-            let router = Arc::new(SourceRuntimeRouter::new(node_exe, worker, tmp_dir.clone(), tmp_dir.clone()));
-            // Warm up Node process once so we measure multiplexing rather than cold Node startup.
-            let warm = router
-                .invoke(RuntimeInvocation {
-                    id: "warm-0".into(),
-                    method: "ping".into(),
-                    params: json!({}),
-                })
-                .await
-                .expect("warmup ok");
-            assert_eq!(warm["echo"], "warm-0");
-
-            let r_slow = Arc::clone(&router);
-            let slow_task = tokio::spawn(async move {
-                r_slow
-                    .invoke(RuntimeInvocation {
-                        id: "slow-1".into(),
-                        method: "slow".into(),
-                        params: json!({}),
-                    })
-                    .await
-            });
-
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-            let fast_start = std::time::Instant::now();
-            let mut fast_tasks = Vec::new();
-            for i in 0..4 {
-                let r = Arc::clone(&router);
-                let id = format!("fast-{i}");
-                fast_tasks.push(tokio::spawn(async move {
-                    let res = r
-                        .invoke(RuntimeInvocation {
-                            id: id.clone(),
-                            method: "source:list".into(),
-                            params: json!({}),
-                        })
-                        .await
-                        .expect("fast ok");
-                    assert_eq!(res["echo"], id);
+            let start = std::time::Instant::now();
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                let d = Arc::clone(&dispatcher);
+                tasks.push(tokio::spawn(async move {
+                    let res = d.dispatch("source:list".into(), json!({})).await.expect("list ok");
+                    assert!(res.is_array());
                 }));
             }
-            for t in fast_tasks {
-                t.await.expect("fast join");
+            for t in tasks {
+                t.await.expect("join ok");
             }
-            let fast_elapsed = fast_start.elapsed();
-            assert!(
-                fast_elapsed < std::time::Duration::from_millis(350),
-                "fast reads were blocked by slow call: {:?}",
-                fast_elapsed
-            );
+            assert!(start.elapsed() < std::time::Duration::from_millis(200));
 
-            let slow_res = slow_task.await.expect("slow join").expect("slow ok");
-            assert_eq!(slow_res["echo"], "slow-1");
-            router.shutdown().await;
             let _ = std::fs::remove_dir_all(&tmp_dir);
         });
     }

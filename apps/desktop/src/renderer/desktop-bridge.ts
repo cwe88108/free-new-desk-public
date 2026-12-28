@@ -1342,6 +1342,54 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       adbForward: (serial?: string) => sidecar('companion:adbForward', serial ? { serial } : {}),
       adbInstall: (serial?: string) => sidecar('companion:adbInstall', serial ? { serial } : {}),
       openApkFolder: () => invokeTauriCommand('shell_open_path', { kind: 'companion' }),
+      localHostStatus: () => sidecar('companion:localHostStatus'),
+      localHostStart: async (input: { memoryMb?: number } = {}) => {
+        const res = await sidecar('companion:localHostStart', input);
+        emitSourcesChanged();
+        emitHealthChanged(true);
+        return res;
+      },
+      localHostStop: async () => {
+        const res = await sidecar('companion:localHostStop');
+        emitSourcesChanged();
+        return res;
+      },
+      localHostRestart: async (input: { memoryMb?: number } = {}) => {
+        const res = await sidecar('companion:localHostRestart', input);
+        emitSourcesChanged();
+        emitHealthChanged(true);
+        return res;
+      },
+      localHostInstallStart: (input: { installDir?: string } = {}) =>
+        sidecar('companion:localHostInstallStart', input),
+      localHostInstallPause: () => sidecar('companion:localHostInstallPause'),
+      localHostInstallCancel: () => sidecar('companion:localHostInstallCancel'),
+      localHostPickInstallDir: async () => {
+        const dir = await invokeTauriCommand<string | null>('dialog_pick_folder', {
+          title: '选择本机无头安卓引擎安装目录（建议选择剩余空间充足的盘符）'
+        });
+        if (!dir) return { canceled: true };
+        const status = await sidecar('companion:localHostSetInstallDir', { dir });
+        return { canceled: false, status };
+      },
+      localHostImportSdkDir: async () => {
+        const path = await invokeTauriCommand<string | null>('dialog_pick_folder', {
+          title: '选择已有的 Android SDK 根目录（含 emulator / platform-tools）'
+        });
+        if (!path) return { canceled: true };
+        return sidecar('companion:localHostImportSdk', { path });
+      },
+      localHostImportOfflineZip: async () => {
+        const path = await invokeTauriCommand<string | null>('dialog_open_file', {
+          title: '选择本机安卓引擎离线压缩包 (.zip)',
+          filters: [{ name: '离线引擎压缩包 (ZIP)', extensions: ['zip'] }]
+        });
+        if (!path) return { canceled: true };
+        return sidecar('companion:localHostImportSdk', { path });
+      },
+      localHostCleanupManaged: () => sidecar('companion:localHostCleanupManaged'),
+      localHostEnableWhpx: () => sidecar('companion:localHostEnableWhpx'),
+      localHostAllowFirewall: () => sidecar('companion:localHostAllowFirewall'),
       dialogSnapshot: () => sidecar('companion:dialogSnapshot'),
       dialogClick: (nodeId: string) => sidecar('companion:dialogClick', { nodeId }),
       dialogSubmit: (inputs: Record<string, string>, clickNodeId?: string) =>

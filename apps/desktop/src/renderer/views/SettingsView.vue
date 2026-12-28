@@ -35,10 +35,85 @@ const busy=ref(false);
 const defaultVolume=ref(80);const autoNext=ref(true);const liveAutoFallback=ref(true);const proxyMode=ref<'proxy'|'direct'>('proxy');const timeoutSeconds=ref(15);
 const selfTestRunning=ref(false);const selfTestProgress=ref(0);const selfTestResults=ref<Array<{name:string;ok:boolean;detail:string}>>([]);let selfTestCancel=false;const selfTestTotal=6;
 const companionEnabled=ref(false);const companionEndpoint=ref('http://127.0.0.1:18765');const companionToken=ref('');const companionBusy=ref(false);const companionStatus=ref<Awaited<ReturnType<NonNullable<typeof window.desktop.companion>['status']>>|null>(null);
+const localAndroidBusy=ref(false);const localActionKind=ref<''|'starting'|'stopping'|'restarting'>('');const localAndroidDetecting=ref(false);const localAndroidStatus=ref<Awaited<ReturnType<NonNullable<NonNullable<typeof window.desktop.companion>['localHostStatus']>>>|null>(null);
+let localInstallPollTimer:ReturnType<typeof setInterval>|null=null;
+
+const localInstallState=computed(()=>localAndroidStatus.value?.installState??null);
+const localInstalling=computed(()=>localInstallState.value?.phase==='downloading'||localInstallState.value?.phase==='extracting');
+const localHasDownloadView=computed(()=>{
+  const ph=localInstallState.value?.phase;
+  return ph==='downloading'||ph==='extracting'||ph==='paused'||ph==='error';
+});
+const localSdkSourceLabel=computed(()=>{
+  const src=localAndroidStatus.value?.sdkSource;
+  if(src==='managed')return'软件托管目录';
+  if(src==='custom')return'已导入外部 SDK';
+  if(src==='system')return'本机已有 SDK';
+  return'未安装';
+});
+const localHasManagedAssets=computed(()=>Boolean(localAndroidStatus.value?.managedSdkExists||localAndroidStatus.value?.avdExists));
+
+function stopLocalInstallPoll(){if(localInstallPollTimer){clearInterval(localInstallPollTimer);localInstallPollTimer=null;}}
+function syncLocalInstallPoll(){
+  if(localInstalling.value){
+    if(!localInstallPollTimer){
+      localInstallPollTimer=setInterval(()=>{void refreshLocalAndroidOnly();},650);
+    }
+  }else{
+    stopLocalInstallPoll();
+  }
+}
+function formatSpeed(bps:number){if(!bps||bps<=0)return'测速中…';const mb=bps/(1024*1024);return mb>=1?`${mb.toFixed(1)} MB/s`:`${Math.max(1,Math.round(bps/1024))} KB/s`;}
+function formatEta(secs:number|null|undefined){if(secs===null||secs===undefined||secs<0)return'';if(secs<60)return`约剩 ${secs} 秒`;const m=Math.floor(secs/60),s=secs%60;return`约剩 ${m} 分 ${s} 秒`;}
+function componentStatusText(c:{status:string;percent:number}){
+  if(c.status==='installed')return'已校验解压';
+  if(c.status==='downloading')return`下载中 ${Math.round(c.percent)}%`;
+  if(c.status==='extracting')return'校验解压中…';
+  if(c.status==='paused')return`已暂停 ${Math.round(c.percent)}%`;
+  if(c.status==='error')return'下载失败';
+  return'等待中';
+}
 
 const seasonMeta:Record<string,string>={spring:'竹青浅碧 · 雨后清透',autumn:'宣纸暖金 · 温润书斋',summer:'朱砂绯红 · 浓烈明艳',winter:'水墨雪峰 · 极简克制'};
 
-async function loadCompanion(){if(!window.desktop.companion)return;try{const st=await window.desktop.companion.status();companionStatus.value=st;companionEnabled.value=st.config.enabled;companionEndpoint.value=st.config.endpoint||'http://127.0.0.1:18765';}catch{/* optional */}}
+async function refreshLocalAndroidOnly(){
+  if(!window.desktop.companion?.localHostStatus)return;
+  try{
+    const prevPhase=localAndroidStatus.value?.installState?.phase;
+    const localSt=await window.desktop.companion.localHostStatus();
+    localAndroidStatus.value=localSt;
+    syncLocalInstallPoll();
+    if((prevPhase==='downloading'||prevPhase==='extracting')&&localSt.installState?.phase==='done'){
+      message.value='本机无头安卓引擎 3 项组件已免代理下载并校验完成，现可一键启动！';
+      await loadCompanion();
+    }
+  }catch{/* optional */}
+}
+async function loadCompanion(){if(!window.desktop.companion)return;try{const [st,localSt]=await Promise.all([window.desktop.companion.status(),window.desktop.companion.localHostStatus?window.desktop.companion.localHostStatus().catch(()=>null):Promise.resolve(null)]);companionStatus.value=st;companionEnabled.value=st.config.enabled;companionEndpoint.value=st.config.endpoint||'http://127.0.0.1:18765';if(localSt){localAndroidStatus.value=localSt;syncLocalInstallPoll();}}catch{/* optional */}}
+async function detectLocalAndroidHost(){
+  if(!window.desktop.companion?.localHostStatus)return;
+  localAndroidDetecting.value=true;
+  try{
+    await loadCompanion();
+    const st=localAndroidStatus.value;
+    if(st?.running)message.value=`检测完成：本机安卓引擎运行中（${st.serial} · ${localSdkSourceLabel.value}）`;
+    else if(st?.sdkReady&&st?.accelReady)message.value=`检测完成：已发现可用本机引擎（${localSdkSourceLabel.value} · API ${st.apiLevel}），无需重复下载，可直接一键启动`;
+    else if(st?.sdkReady&&!st?.accelReady)message.value=`检测完成：已找到本地 SDK，但 WHPX 硬件虚拟化未开启（${st.accelDetail}）`;
+    else message.value='检测完成：未发现已安装的 Android SDK / WSABuilds / MuMu 模拟器，可点击「一键免代理下载安装」或导入本地 SDK';
+  }catch(error){message.value=error instanceof Error?error.message:String(error);}finally{localAndroidDetecting.value=false;}
+}
+async function startLocalAndroidHost(){if(!window.desktop.companion?.localHostStart)return;localAndroidBusy.value=true;localActionKind.value='starting';companionBusy.value=true;message.value='正在后台无头启动本机安卓引擎并自动安装/配对伴侣（首次冷启约 20 秒，后续 Quick Boot 快照约 6 秒）…';try{const res=await window.desktop.companion.localHostStart();companionEnabled.value=true;companionEndpoint.value=res.endpoint;message.value=res.message;await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);await loadCompanion();}finally{localAndroidBusy.value=false;localActionKind.value='';companionBusy.value=false;}}
+async function stopLocalAndroidHost(){if(!window.desktop.companion?.localHostStop)return;localAndroidBusy.value=true;localActionKind.value='stopping';companionBusy.value=true;message.value='正在关闭本机无头安卓引擎并释放全部内存（若进程已挂起将自动强杀清理）…';try{const res=await window.desktop.companion.localHostStop();if(res.status)localAndroidStatus.value=res.status;message.value=res.message;await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);await loadCompanion();}finally{localAndroidBusy.value=false;localActionKind.value='';companionBusy.value=false;}}
+async function restartLocalAndroidHost(){if(!window.desktop.companion?.localHostRestart)return;localAndroidBusy.value=true;localActionKind.value='restarting';companionBusy.value=true;message.value='正在彻底关闭旧实例并重新启动本机无头安卓引擎…';try{const res=await window.desktop.companion.localHostRestart();companionEnabled.value=true;companionEndpoint.value=res.endpoint;message.value=res.message;await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);await loadCompanion();}finally{localAndroidBusy.value=false;localActionKind.value='';companionBusy.value=false;}}
+async function startLocalAndroidInstall(){if(!window.desktop.companion?.localHostInstallStart)return;localAndroidBusy.value=true;try{await window.desktop.companion.localHostInstallStart(localAndroidStatus.value?.installDir?{installDir:localAndroidStatus.value.installDir}:{});message.value='已启动国内免代理下载（自动优选腾讯云镜像 / Google 国内 CDN，支持断点续传）…';await refreshLocalAndroidOnly();}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{localAndroidBusy.value=false;}}
+async function pauseLocalAndroidInstall(){if(!window.desktop.companion?.localHostInstallPause)return;try{await window.desktop.companion.localHostInstallPause();await refreshLocalAndroidOnly();message.value='已暂停下载（断点进度已保留）';}catch(error){message.value=error instanceof Error?error.message:String(error);}}
+async function cancelLocalAndroidInstall(){if(!window.desktop.companion?.localHostInstallCancel)return;if(!window.confirm('确认取消当前下载并清理未完成的临时缓存？（已解压完成的组件不受影响）'))return;try{await window.desktop.companion.localHostInstallCancel();await refreshLocalAndroidOnly();message.value='已取消下载并清理未完成缓存';}catch(error){message.value=error instanceof Error?error.message:String(error);}}
+async function pickLocalInstallDir(){if(!window.desktop.companion?.localHostPickInstallDir)return;try{const res=await window.desktop.companion.localHostPickInstallDir();if(res.canceled)return;if(res.status)localAndroidStatus.value=res.status;message.value=`已更新引擎安装目录：${localAndroidStatus.value?.installDir??''}`;}catch(error){message.value=error instanceof Error?error.message:String(error);}}
+async function importLocalSdkDir(){if(!window.desktop.companion?.localHostImportSdkDir)return;localAndroidBusy.value=true;try{const res=await window.desktop.companion.localHostImportSdkDir();if(res.canceled)return;if(res.status)localAndroidStatus.value=res.status;message.value=res.message||'已关联本地 Android SDK';await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{localAndroidBusy.value=false;}}
+async function importLocalOfflineZip(){if(!window.desktop.companion?.localHostImportOfflineZip)return;localAndroidBusy.value=true;message.value='正在安全解压离线引擎压缩包，请稍候…';try{const res=await window.desktop.companion.localHostImportOfflineZip();if(res.canceled){message.value='';return;}if(res.status)localAndroidStatus.value=res.status;message.value=res.message||'离线引擎包解压完成';await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{localAndroidBusy.value=false;}}
+async function cleanupManagedAndroid(){if(!window.desktop.companion?.localHostCleanupManaged)return;if(!window.confirm('确认清理软件托管的本机安卓引擎与 AVD 快照？\n\n安全保证：仅删除软件托管目录（android-sdk 与 FreeNewDesk_Companion.avd），绝不触碰您原本安装的外部 Android Studio SDK。'))return;localAndroidBusy.value=true;try{const res=await window.desktop.companion.localHostCleanupManaged();localAndroidStatus.value=res.status;message.value=res.message;await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{localAndroidBusy.value=false;}}
+async function enableLocalWhpx(){if(!window.desktop.companion?.localHostEnableWhpx)return;localAndroidBusy.value=true;message.value='已弹出系统管理员确认窗口（UAC），请点击“是”开启 WHPX 硬件虚拟化…';try{const res=await window.desktop.companion.localHostEnableWhpx();localAndroidStatus.value=res.status;message.value=res.message;}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{localAndroidBusy.value=false;}}
+async function allowLocalFirewall(){if(!window.desktop.companion?.localHostAllowFirewall)return;localAndroidBusy.value=true;message.value='已弹出系统管理员确认窗口（UAC），请点击“是”添加仅限 127.0.0.1 回环的防火墙放行规则…';try{const res=await window.desktop.companion.localHostAllowFirewall();localAndroidStatus.value=res.status;message.value=res.message;}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{localAndroidBusy.value=false;}}
 async function saveCompanion(){if(!window.desktop.companion)return;companionBusy.value=true;try{const res=await window.desktop.companion.save({enabled:companionEnabled.value,endpoint:companionEndpoint.value.trim(),...(companionToken.value.trim()?{token:companionToken.value.trim()}:{})});companionToken.value='';await loadCompanion();if(res.probe?.ok){message.value=`Android Companion 已连接（Android API ${res.probe.apiLevel??'?'} · ${res.probe.latencyMs}ms），现可在来源页刷新并启用 T3_JAR 点播源`;}else if(companionEnabled.value){message.value=res.probe?.error?`设置已保存，但连接失败：${res.probe.error}`:'设置已保存，请确认伴侣端已启动并填入正确配对令牌';}else{message.value='Android Companion 已停用';}}catch(error){message.value=settingFailure(error);}finally{companionBusy.value=false;}}
 async function adbForwardCompanion(){if(!window.desktop.companion)return;companionBusy.value=true;try{const res=await window.desktop.companion.adbForward();companionEndpoint.value=res.endpoint;message.value=res.message;await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{companionBusy.value=false;}}
 async function adbInstallCompanion(){if(!window.desktop.companion)return;companionBusy.value=true;try{const res=await window.desktop.companion.adbInstall();companionEndpoint.value='http://127.0.0.1:18765';message.value=res.message;await loadCompanion();}catch(error){message.value=error instanceof Error?error.message:String(error);}finally{companionBusy.value=false;}}
@@ -103,7 +178,7 @@ onMounted(async()=>{
   if(route.query.section==='companion'){await nextTick();scrollToSection('sec-companion');}
   if(route.query.section==='diagnostics'){await nextTick();scrollToSection('sec-reservations');}
 });
-onBeforeUnmount(()=>{window.removeEventListener('keydown',dialogEscape);});
+onBeforeUnmount(()=>{stopLocalInstallPoll();window.removeEventListener('keydown',dialogEscape);});
 </script>
 
 <template>
@@ -345,8 +420,8 @@ onBeforeUnmount(()=>{window.removeEventListener('keydown',dialogEscape);});
                 <small v-else>通过手机、电视盒子或安卓模拟器运行伴侣 APK，兼容加壳 DEX/JAR 4K 点播源</small>
               </div>
             </div>
-            <span class="badge" :class="companionStatus?.probe?.ok?'good':companionEnabled?'warn':''">
-              {{companionStatus?.probe?.ok?'已连接':companionEnabled?'待连接':'未启用'}}
+            <span class="badge" :class="localInstalling?'good':companionStatus?.probe?.ok?'good':companionEnabled?'warn':''">
+              {{localInstalling?`下载安装中 ${Math.round(localInstallState?.percent??0)}%`:companionStatus?.probe?.ok?`已连接 · ${companionStatus.probe.latencyMs}ms`:companionEnabled?'待连接':'未启用'}}
             </span>
           </div>
           <div class="sc-body">
@@ -354,23 +429,159 @@ onBeforeUnmount(()=>{window.removeEventListener('keydown',dialogEscape);});
               <div class="sr-label"><strong>启用 Android Companion 运行 T3_JAR 点播源</strong></div>
               <button type="button" class="switch" role="switch" :aria-checked="companionEnabled" :class="{on:companionEnabled}" @click="companionEnabled=!companionEnabled"><i/></button>
             </div>
-            <div class="companion-inputs">
-              <div class="field-col">
-                <label>伴侣服务地址（ADB 用 127.0.0.1:18765，局域网填设备 IP）</label>
-                <input v-model="companionEndpoint" type="text" placeholder="http://127.0.0.1:18765" spellcheck="false"/>
+
+            <!-- 本机无头安卓引擎升级面板（与 V2 概念图 1:1 对应） -->
+            <div v-if="localAndroidStatus?.supported" class="local-android-panel" :class="{'is-running':localAndroidStatus.running}">
+              <div class="la-head">
+                <div class="la-title-wrap">
+                  <strong>本机无头安卓引擎</strong>
+                  <span class="la-tag-sub">单机免设备 · 免代理 · 免 JDK</span>
+                  <span class="badge" :class="localAndroidStatus.running?(localAndroidStatus.healthy===false?'warn':'good'):localInstalling?'good':localAndroidStatus.sdkReady&&localAndroidStatus.accelReady?'':'warn'">
+                    {{localAndroidStatus.running?(localAndroidStatus.healthy===false?'运行异常 · 未响应':'运行中 · 零窗口'):localInstalling?`下载中 ${Math.round(localInstallState?.percent??0)}%`:localAndroidStatus.sdkReady&&localAndroidStatus.accelReady?'就绪 · 0 MB 闲置':'待配置'}}
+                  </span>
+                </div>
+                <button type="button" class="la-detect-btn" :disabled="localAndroidDetecting||localAndroidBusy" @click="detectLocalAndroidHost">
+                  {{localAndroidDetecting?'检测中…':'检测本机已有引擎'}}
+                </button>
               </div>
-              <div class="field-col">
-                <label>配对令牌（从伴侣端复制）</label>
-                <input v-model="companionToken" type="password" autocomplete="off" spellcheck="false" :placeholder="companionStatus?.config.tokenConfigured?`已保存（${companionStatus.config.tokenPreview}），留空保留`:'粘贴伴侣端显示的配对令牌'"/>
+
+              <!-- 3 项环境自检胶囊条 -->
+              <div class="la-env-strip">
+                <div class="la-pill" :class="localAndroidStatus.accelReady?'ok':'warn'">
+                  <span>{{localAndroidStatus.accelReady?'✓ WHPX 硬件虚拟化已就绪':'⚠ WHPX 硬件虚拟化未开启'}}</span>
+                  <button v-if="!localAndroidStatus.accelReady" type="button" class="la-mini-btn" :disabled="localAndroidBusy" @click="enableLocalWhpx">一键开启</button>
+                </div>
+                <div class="la-pill" :class="localAndroidStatus.firewallReady!==false?'ok':'warn'">
+                  <span>{{localAndroidStatus.firewallReady!==false?'✓ 本机回环防火墙已就绪':'⚠ 本机回环待放行'}}</span>
+                  <button v-if="localAndroidStatus.firewallReady===false" type="button" class="la-mini-btn" :disabled="localAndroidBusy" @click="allowLocalFirewall">一键放行</button>
+                </div>
+                <div class="la-pill" :class="localAndroidStatus.running?(localAndroidStatus.healthy===false?'warn':'ok'):localAndroidStatus.sdkReady?'ok':localInstalling?'active':'muted'">
+                  <span v-if="localAndroidStatus.running&&localAndroidStatus.healthy===false">⚠ 进程存活但伴侣失联（可强制重启）</span>
+                  <span v-else-if="localAndroidStatus.running">✓ eth0 + 三路 DNS · arm64-v8a</span>
+                  <span v-else-if="localInstalling">↻ 组件 {{localInstallState?.installedCount??0}}/{{localInstallState?.totalCount??3}} · {{localInstallState?.mirrorLabel||'优选源中'}}</span>
+                  <span v-else-if="localAndroidStatus.sdkReady">✓ {{localSdkSourceLabel}}（API {{localAndroidStatus.apiLevel}}）</span>
+                  <span v-else>○ 未检测到可用引擎（SDK/WSA/MuMu）</span>
+                </div>
+              </div>
+
+              <!-- 态 1：国内免代理下载 / 解压 / 暂停 / 错误进度区 -->
+              <div v-if="localHasDownloadView" class="la-download-box">
+                <div class="la-storage-row">
+                  <span class="la-path" :title="localAndroidStatus.installDir">
+                    安装目录：<strong>{{localAndroidStatus.installDir}}</strong>
+                    <em v-if="localAndroidStatus.freeSpaceGb!=null">（剩余 {{localAndroidStatus.freeSpaceGb}} GB）</em>
+                  </span>
+                  <span class="la-mirror-note">国内免代理自动优选 · 断点续传</span>
+                </div>
+                <div class="la-prog-head">
+                  <strong>{{localInstallState?.activeLabel||'正在准备下载…'}}</strong>
+                  <span class="tnum">
+                    {{Math.round(localInstallState?.percent??0)}}%
+                    <template v-if="localInstallState?.phase==='downloading'"> · {{formatSpeed(localInstallState.speedBps)}} {{formatEta(localInstallState.etaSecs)}}</template>
+                  </span>
+                </div>
+                <div class="la-prog-rail"><i :style="{width:`${Math.min(100,Math.max(2,localInstallState?.percent??0))}%`}"/></div>
+                <p v-if="localInstallState?.error" class="la-error-msg">{{localInstallState.error}}</p>
+                <div v-if="localAndroidStatus.components?.length" class="la-comp-list">
+                  <div v-for="comp in localAndroidStatus.components" :key="comp.id" class="la-comp-row">
+                    <span class="la-comp-name">
+                      <em class="la-dot" :class="comp.status">{{comp.status==='installed'?'✓':comp.status==='downloading'||comp.status==='extracting'?'↻':comp.status==='error'?'!':'○'}}</em>
+                      {{comp.name}}
+                    </span>
+                    <span class="la-comp-size tnum">{{formatBytes(comp.downloadedBytes)}} / {{formatBytes(comp.totalBytes)}}</span>
+                    <span class="la-comp-badge" :class="comp.status">{{componentStatusText(comp)}}</span>
+                  </div>
+                </div>
+                <div class="la-actions">
+                  <button v-if="localInstalling" type="button" class="secondary-button" @click="pauseLocalAndroidInstall">暂停下载</button>
+                  <button v-else type="button" class="primary-button" :disabled="localAndroidBusy" @click="startLocalAndroidInstall">继续断点续传</button>
+                  <button type="button" class="secondary-button" :disabled="localInstalling||localAndroidBusy" @click="importLocalSdkDir">导入已有 SDK</button>
+                  <button type="button" class="text-link" @click="cancelLocalAndroidInstall">取消</button>
+                </div>
+              </div>
+
+              <!-- 态 2：引擎运行中（4 宫格精简指标 + 释放内存/重启/安全清理） -->
+              <div v-else-if="localAndroidStatus.running" class="la-running-box">
+                <p v-if="localAndroidStatus.healthy===false&&localAndroidStatus.healthDetail" class="la-error-msg">{{localAndroidStatus.healthDetail}}</p>
+                <div class="la-metrics-4">
+                  <div class="la-metric"><small>实例设备</small><strong class="tnum">{{localAndroidStatus.serial||'emulator-5564'}}</strong></div>
+                  <div class="la-metric"><small>兼容架构</small><strong>Android {{localAndroidStatus.apiLevel||15}} · arm64-v8a</strong></div>
+                  <div class="la-metric"><small>内存封顶</small><strong class="tnum">{{localAndroidStatus.memoryLimitMb}} MB（退出归零）</strong></div>
+                  <div class="la-metric"><small>连接状态</small><strong>{{localAndroidStatus.healthy===false?'伴侣未响应（需重启）':localAndroidStatus.avdExists?'Quick Boot 已就绪':'运行正常'}}</strong></div>
+                </div>
+                <div class="la-actions">
+                  <button v-if="localAndroidStatus.healthy===false" type="button" class="primary-button" :disabled="localAndroidBusy||companionBusy" @click="restartLocalAndroidHost">
+                    {{localActionKind==='restarting'?'正在强制重启恢复…':'强制重启恢复引擎'}}
+                  </button>
+                  <button type="button" class="secondary-button" :disabled="localAndroidBusy||companionBusy" @click="stopLocalAndroidHost">
+                    {{localActionKind==='stopping'?'正在关闭并释放内存…':localAndroidStatus.healthy===false?'强制停止释放内存':'停止引擎释放内存（0 MB）'}}
+                  </button>
+                  <button v-if="localAndroidStatus.healthy!==false" type="button" class="secondary-button" :disabled="localAndroidBusy||companionBusy" @click="restartLocalAndroidHost">
+                    {{localActionKind==='restarting'?'正在重启引擎…':'重启引擎'}}
+                  </button>
+                  <button v-if="localHasManagedAssets" type="button" class="text-link" :disabled="localAndroidBusy" title="仅清理软件托管目录与受管 AVD，不动外部已有 SDK" @click="cleanupManagedAndroid">清理托管引擎</button>
+                </div>
+              </div>
+
+              <!-- 态 3：已有引擎就绪（闲置 0 MB，一键启动） -->
+              <div v-else-if="localAndroidStatus.sdkReady" class="la-ready-box">
+                <div class="la-storage-row">
+                  <span class="la-path" :title="localAndroidStatus.sdkRoot">
+                    已就绪引擎：<strong>{{localAndroidStatus.sdkRoot}}</strong>（{{localSdkSourceLabel}} · API {{localAndroidStatus.apiLevel}}）
+                  </span>
+                  <span class="la-mirror-note">按需启停 · 闲置占 0 MB</span>
+                </div>
+                <div class="la-actions">
+                  <button type="button" class="primary-button" :disabled="localAndroidBusy||companionBusy||!localAndroidStatus.accelReady" @click="startLocalAndroidHost">
+                    {{localAndroidBusy?'启动配对中…':'一键本机无头启动'}}
+                  </button>
+                  <button type="button" class="secondary-button" :disabled="localAndroidBusy" @click="importLocalSdkDir">切换/导入 SDK</button>
+                  <button v-if="localHasManagedAssets" type="button" class="text-link" :disabled="localAndroidBusy" title="仅清理软件托管目录与受管 AVD，不动外部已有 SDK" @click="cleanupManagedAndroid">清理托管引擎</button>
+                </div>
+              </div>
+
+              <!-- 态 4：新电脑未检测到引擎（国内免代理一键下载 + 更改目录 + 导入已有 SDK/离线包） -->
+              <div v-else class="la-setup-box">
+                <div class="la-storage-row">
+                  <span class="la-path" :title="localAndroidStatus.installDir">
+                    安装位置：<strong>{{localAndroidStatus.installDir}}</strong>
+                    <em v-if="localAndroidStatus.freeSpaceGb!=null">（剩余 {{localAndroidStatus.freeSpaceGb}} GB）</em>
+                  </span>
+                  <button type="button" class="text-link" :disabled="localAndroidBusy" @click="pickLocalInstallDir">更改目录</button>
+                </div>
+                <small class="la-setup-hint">国内免代理源：自动优选 腾讯云国内镜像 / Google 国内 CDN（共约 2.02 GB · 含 arm64-v8a 转译 · 支持断点续传 · 免装 JDK）</small>
+                <div class="la-actions">
+                  <button type="button" class="primary-button" :disabled="localAndroidBusy" @click="startLocalAndroidInstall">一键免代理下载安装（~2.02 GB）</button>
+                  <button type="button" class="secondary-button" :disabled="localAndroidDetecting||localAndroidBusy" @click="detectLocalAndroidHost">检测本机已有引擎</button>
+                  <button type="button" class="secondary-button" :disabled="localAndroidBusy" @click="importLocalSdkDir">导入已有 SDK</button>
+                  <button type="button" class="text-link" :disabled="localAndroidBusy" @click="importLocalOfflineZip">导入离线 ZIP</button>
+                </div>
               </div>
             </div>
-            <small class="adb-hint" v-if="companionStatus?.adbDevices?.length">ADB 已检测设备：{{companionStatus.adbDevices.map(d=>`${d.model||d.serial}(${d.state})`).join('、')}}</small>
-            <small class="adb-hint" v-else>未检测到 USB/模拟器 ADB 设备；也可安装 APK 到同 Wi-Fi 设备后直连局域网地址。</small>
-            <div class="companion-actions">
-              <button class="primary-button" :disabled="companionBusy" @click="saveCompanion">保存并测试连接</button>
-              <button class="secondary-button" :disabled="companionBusy||!companionStatus?.adbAvailable" @click="adbForwardCompanion">一键 ADB 转发</button>
-              <button class="secondary-button" :disabled="companionBusy||!companionStatus?.adbAvailable||!companionStatus?.apkExists" @click="adbInstallCompanion">一键安装伴侣 APK</button>
-              <button class="text-link" @click="openCompanionApkDir">打开 APK 目录</button>
+
+            <!-- 底部全程展开：手机 / 电视盒子 / 外部模拟器局域网手动配对（永不折叠） -->
+            <div class="companion-manual-section">
+              <div class="cm-head">
+                <strong>手机 / 电视盒子 / 外部模拟器局域网配对</strong>
+                <small v-if="companionStatus?.adbDevices?.length">ADB 已检测：{{companionStatus.adbDevices.map(d=>`${d.model||d.serial}(${d.state})`).join('、')}}</small>
+                <small v-else>也可安装伴侣 APK 到同 Wi-Fi 手机/电视盒子直连</small>
+              </div>
+              <div class="companion-inputs">
+                <div class="field-col">
+                  <label>伴侣服务地址（本机/ADB 用 127.0.0.1:18765，局域网填设备 IP）</label>
+                  <input v-model="companionEndpoint" type="text" placeholder="http://127.0.0.1:18765" spellcheck="false"/>
+                </div>
+                <div class="field-col">
+                  <label>配对令牌（自动配对后留空保留，手动模式从伴侣端复制）</label>
+                  <input v-model="companionToken" type="password" autocomplete="off" spellcheck="false" :placeholder="companionStatus?.config.tokenConfigured?`已保存（${companionStatus.config.tokenPreview}），留空保留`:'粘贴伴侣端显示的配对令牌'"/>
+                </div>
+              </div>
+              <div class="companion-actions">
+                <button class="primary-button" :disabled="companionBusy" @click="saveCompanion">保存并测试连接</button>
+                <button class="secondary-button" :disabled="companionBusy||!companionStatus?.adbAvailable" @click="adbForwardCompanion">一键 ADB 转发</button>
+                <button class="secondary-button" :disabled="companionBusy||!companionStatus?.adbAvailable||!companionStatus?.apkExists" @click="adbInstallCompanion">一键安装伴侣 APK</button>
+                <button class="text-link" @click="openCompanionApkDir">打开 APK 目录</button>
+              </div>
             </div>
           </div>
         </article>
@@ -559,11 +770,62 @@ onBeforeUnmount(()=>{window.removeEventListener('keydown',dialogEscape);});
 .ns-item small{color:var(--muted);margin-left:6px}
 .ns-ops{display:flex;gap:5px}
 
-.companion-inputs{display:grid;grid-template-columns:1.15fr 1fr;gap:10px;margin-bottom:7px}
+.companion-inputs{display:grid;grid-template-columns:1.15fr 1fr;gap:10px;margin-bottom:8px}
+.local-android-panel{display:flex;flex-direction:column;gap:9px;padding:11px 12px;margin:6px 0 11px;border-radius:11px;background:var(--surface-2);border:1px solid var(--line-soft);transition:border-color .18s ease}
+.local-android-panel.is-running{border-color:color-mix(in srgb,var(--accent) 55%,var(--line-soft))}
+.la-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.la-title-wrap{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.la-title-wrap strong{font-size:12.5px;font-weight:700}
+.la-tag-sub{font-size:11px;color:var(--muted)}
+.la-detect-btn{height:26px;padding:0 10px;border-radius:7px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:11.5px;font-weight:500;cursor:pointer;white-space:nowrap}
+.la-detect-btn:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.la-detect-btn:disabled{opacity:.55;cursor:not-allowed}
+.la-env-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.la-pill{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;border-radius:8px;font-size:11px;font-weight:500;background:var(--surface);border:1px solid var(--line-soft);min-width:0}
+.la-pill span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.la-pill.ok{color:var(--good);border-color:color-mix(in srgb,var(--good) 28%,var(--line-soft))}
+.la-pill.warn{color:var(--warn,#b45309);border-color:color-mix(in srgb,var(--warn,#d97706) 35%,var(--line-soft))}
+.la-pill.active{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,var(--line-soft))}
+.la-pill.muted{color:var(--muted)}
+.la-mini-btn{height:21px;padding:0 7px;border-radius:5px;border:1px solid currentColor;background:transparent;color:inherit;font-size:10.5px;font-weight:600;cursor:pointer;flex-shrink:0}
+.la-mini-btn:hover:not(:disabled){background:color-mix(in srgb,currentColor 10%,transparent)}
+.la-storage-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)}
+.la-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.la-path strong{color:var(--text);font-weight:600}
+.la-path em{font-style:normal;color:var(--muted)}
+.la-mirror-note{font-size:11px;color:var(--muted);white-space:nowrap}
+.la-setup-hint{display:block;font-size:11px;color:var(--muted);line-height:1.45;margin:4px 0 8px}
+.la-download-box,.la-running-box,.la-ready-box,.la-setup-box{display:flex;flex-direction:column;gap:8px}
+.la-prog-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+.la-prog-head strong{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.la-prog-head span{font-size:11.5px;color:var(--accent);font-weight:600;white-space:nowrap}
+.la-prog-rail{height:7px;border-radius:99px;background:var(--line-soft);overflow:hidden}
+.la-prog-rail i{display:block;height:100%;border-radius:99px;background:var(--progress-fill,var(--accent));transition:width .25s ease}
+.la-error-msg{margin:0;font-size:11.5px;color:var(--danger);line-height:1.4}
+.la-comp-list{display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;background:var(--surface);border:1px solid var(--line-soft)}
+.la-comp-row{display:grid;grid-template-columns:1fr auto auto;gap:10px;align-items:center;font-size:11.5px}
+.la-comp-name{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.la-dot{font-style:normal;font-weight:700;width:13px;text-align:center}
+.la-dot.installed{color:var(--good)}
+.la-dot.downloading,.la-dot.extracting{color:var(--accent)}
+.la-dot.error{color:var(--danger)}
+.la-comp-size{font-size:11px;color:var(--muted);white-space:nowrap}
+.la-comp-badge{font-size:10.5px;padding:2px 7px;border-radius:99px;background:var(--surface-2);color:var(--muted);white-space:nowrap}
+.la-comp-badge.installed{color:var(--good);background:color-mix(in srgb,var(--good) 12%,var(--surface))}
+.la-comp-badge.downloading,.la-comp-badge.extracting{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--surface))}
+.la-comp-badge.error{color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,var(--surface))}
+.la-metrics-4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
+.la-metric{padding:7px 9px;border-radius:8px;background:var(--surface);border:1px solid var(--line-soft);min-width:0}
+.la-metric small{display:block;font-size:10.5px;color:var(--muted)}
+.la-metric strong{display:block;font-size:11.5px;font-weight:650;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.la-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px}
+.companion-manual-section{border-top:1px solid var(--line-soft);padding-top:10px;margin-top:2px}
+.cm-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:7px}
+.cm-head strong{font-size:12px;font-weight:650}
+.cm-head small{font-size:11px;color:var(--muted)}
 .field-col{display:flex;flex-direction:column;gap:4px}
 .field-col label{font-size:11px;color:var(--muted);font-weight:500}
 .field-col input{height:32px;font-size:12px}
-.adb-hint{display:block;font-size:11px;color:var(--muted);margin-bottom:9px}
 .companion-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 
 .kv-mini{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -609,5 +871,5 @@ onBeforeUnmount(()=>{window.removeEventListener('keydown',dialogEscape);});
 .selftest-list dd.danger{color:var(--danger)}
 .event-dialog{position:fixed;inset:0;margin:auto;z-index:2000;max-width:620px;border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--text)}
 .event-dialog pre{white-space:pre-wrap;word-break:break-word;max-height:55vh;overflow:auto;font-size:11.5px}
-@media(max-width:1100px){.appearance-split,.two-col-equal,.two-col-weighted,.bottom-split{grid-template-columns:1fr}.env-strip{grid-template-columns:repeat(2,1fr)}.maint-grid-4,.version-drawer{grid-template-columns:repeat(2,1fr)}.companion-inputs{grid-template-columns:1fr}}
+@media(max-width:1100px){.appearance-split,.two-col-equal,.two-col-weighted,.bottom-split{grid-template-columns:1fr}.env-strip,.la-metrics-4{grid-template-columns:repeat(2,1fr)}.la-env-strip{grid-template-columns:1fr}.maint-grid-4,.version-drawer{grid-template-columns:repeat(2,1fr)}.companion-inputs{grid-template-columns:1fr}}
 </style>

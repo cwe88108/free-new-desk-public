@@ -43,6 +43,12 @@ public final class CompanionForegroundService extends Service {
         activeToken = next;
         return next;
     }
+    static void setToken(Context ctx, String next) {
+        if (next == null || next.trim().length() < 16) return;
+        String clean = next.trim();
+        ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("token", clean).apply();
+        activeToken = clean;
+    }
     static boolean isAllowLan() { return activeLan; }
     static int getRequestCount() { return activeServer != null ? activeServer.getRequestCount() : 0; }
     static int getLoadedJarCount() { return activeServer != null ? activeServer.getLoadedJarCount() : 0; }

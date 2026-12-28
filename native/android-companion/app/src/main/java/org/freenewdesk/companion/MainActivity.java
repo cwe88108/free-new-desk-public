@@ -174,9 +174,33 @@ public final class MainActivity extends Activity {
         setContentView(scroll);
         updateUi();
 
-        // Auto-start if launched via ADB with --ez auto_start true
-        if (getIntent() != null && getIntent().getBooleanExtra("auto_start", false) && !CompanionForegroundService.isRunning()) {
+        handleLaunchIntent(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleLaunchIntent(intent);
+    }
+
+    private void handleLaunchIntent(Intent intent) {
+        // Auto-start & optional zero-touch token pairing when launched via local ADB host
+        if (intent == null || !intent.getBooleanExtra("auto_start", false)) {
+            return;
+        }
+        String presetToken = intent.getStringExtra(CompanionForegroundService.EXTRA_TOKEN);
+        boolean tokenUpdated = false;
+        if (presetToken != null && presetToken.trim().length() >= 16) {
+            CompanionForegroundService.setToken(this, presetToken.trim());
+            tokenUpdated = true;
+        }
+        if (intent.hasExtra(CompanionForegroundService.EXTRA_ALLOW_LAN) && lanSwitch != null) {
+            lanSwitch.setChecked(intent.getBooleanExtra(CompanionForegroundService.EXTRA_ALLOW_LAN, false));
+        }
+        if (!CompanionForegroundService.isRunning() || tokenUpdated) {
             startCompanion();
+        } else {
+            updateUi();
         }
     }
 

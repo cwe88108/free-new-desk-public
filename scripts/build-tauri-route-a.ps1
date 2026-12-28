@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-Write-Host '=== Free New Desk V1.7.0 Route A (Tauri 2 + WebView2 + Trimmed Node Sidecar) Build ==='
+Write-Host '=== Free New Desk Route B (Pure Rust + Tauri 2 + WebView2 + QuickJS-NG, Zero Node) Build ==='
 
 # 1. Verify Rust / Cargo toolchain
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -26,7 +26,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $cmake --build native/player-host/build --config Release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 3. Build TypeScript workspaces, Vite renderer, root CA bundle, and trimmed runtime-node-modules (~9.3 MiB)
+# 3. Build TypeScript workspaces, Vite renderer, and root CA bundle (Zero Node sidecar in Route B!)
 if (-not (Test-Path 'assets\app-icon.ico')) {
   npm run prepare:icons
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -35,21 +35,25 @@ node -e "const fs=require('fs'),tls=require('tls');fs.mkdirSync('dist',{recursiv
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 npm run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-npm run prepare:runtime
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 4. Stage Route A Node sidecar bundle
+# 4. Ensure Android Companion APK exists and is synced to latest release build (no node.exe / route-a-sidecar staged in Route B)
 $sidecarDir = Join-Path $root '.packaging\route-a-sidecar'
 if (Test-Path $sidecarDir) { Remove-Item -Recurse -Force $sidecarDir }
-New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
-$nodeExe = (Get-Command node).Source
-Copy-Item -Force $nodeExe (Join-Path $sidecarDir 'node.exe')
-Copy-Item -Force (Join-Path $root 'scripts\route-a-sidecar.mjs') (Join-Path $sidecarDir 'sidecar-entry.mjs')
-Copy-Item -Recurse -Force (Join-Path $root '.packaging\runtime-node-modules') (Join-Path $sidecarDir 'node_modules')
-if (-not (Test-Path (Join-Path $root '.packaging\companion\Free-New-Desk-Companion.apk'))) {
+$stagedApk = Join-Path $root '.packaging\companion\Free-New-Desk-Companion.apk'
+$releaseApk = Get-ChildItem (Join-Path $root 'dist\releases') -Filter 'Free-New-Desk-Companion-*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $releaseApk -and -not (Test-Path $stagedApk)) {
   if (Test-Path (Join-Path $root 'scripts\build-android-companion.mjs')) {
     node (Join-Path $root 'scripts\build-android-companion.mjs')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $releaseApk = Get-ChildItem (Join-Path $root 'dist\releases') -Filter 'Free-New-Desk-Companion-*.apk' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  }
+}
+if ($releaseApk) {
+  $needCopy = (-not (Test-Path $stagedApk)) -or ($releaseApk.LastWriteTime -gt (Get-Item $stagedApk).LastWriteTime) -or ($releaseApk.Length -ne (Get-Item $stagedApk).Length)
+  if ($needCopy) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $stagedApk) | Out-Null
+    Copy-Item -Force $releaseApk.FullName $stagedApk
+    Write-Host "Synced latest Companion APK: $($releaseApk.Name) -> .packaging/companion/Free-New-Desk-Companion.apk"
   }
 }
 
@@ -75,17 +79,17 @@ try {
   Pop-Location
 }
 
-# 6. Hard installer size gate (<= 71.9 MiB = 50% of 143.9 MiB baseline)
+# 6. Hard installer size gate (Route B Zero-Node target <= 48.0 MiB, vs 143.9 MiB Electron baseline)
 $nsisDir = Join-Path $root 'apps\desktop-tauri\target\release\bundle\nsis'
 if (Test-Path $nsisDir) {
-  $setup = Get-ChildItem $nsisDir -Filter '*.exe' | Select-Object -First 1
+  $setup = Get-ChildItem $nsisDir -Filter '*.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
   if ($setup) {
     $sizeMiB = [Math]::Round($setup.Length / 1MB, 2)
-    Write-Host "Route A NSIS installer: $($setup.Name) = $sizeMiB MiB"
-    if ($sizeMiB -gt 71.9) {
-      Write-Error "Size gate FAILED: $sizeMiB MiB exceeds 71.9 MiB (50% of V1.7.0 Electron baseline)."
+    Write-Host "Route B Zero-Node NSIS installer: $($setup.Name) = $sizeMiB MiB"
+    if ($sizeMiB -gt 48.0) {
+      Write-Error "Size gate FAILED: $sizeMiB MiB exceeds 48.0 MiB Route B Zero-Node budget."
       exit 3
     }
-    Write-Host "Size gate PASSED ($sizeMiB MiB <= 71.9 MiB)."
+    Write-Host "Size gate PASSED ($sizeMiB MiB <= 48.0 MiB, Zero node.exe!)."
   }
 }

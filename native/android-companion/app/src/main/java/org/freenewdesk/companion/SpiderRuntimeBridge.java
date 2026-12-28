@@ -35,6 +35,8 @@ final class SpiderRuntimeBridge {
     private final File nativeLibCacheDir;
     private final ConcurrentHashMap<String, LoadedJar> jarMap = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, SpiderEntry> spiderMap = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> jarLoadLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> sourceInitLocks = new ConcurrentHashMap<>();
     private final List<String> recentSourceOrder = Collections.synchronizedList(new ArrayList<>());
 
     private volatile int proxyPort = 0;
@@ -110,7 +112,7 @@ final class SpiderRuntimeBridge {
     int loadedJarCount() { return jarMap.size(); }
     int activeSpiderCount() { return spiderMap.size(); }
 
-    synchronized SpiderEntry initSpider(
+    SpiderEntry initSpider(
         String sourceId,
         String jarUrl,
         String jarMd5,
@@ -123,27 +125,30 @@ final class SpiderRuntimeBridge {
         ensureQuickJsInitialized();
         String resolvedClass = normalizeClassName(className);
         LoadedJar jar = getOrLoadJar(jarUrl, jarMd5, headers);
-        // Re-check secondary loader in case Init populated it asynchronously.
-        ClassLoader latestSecondary = extractSecondaryLoader(jar.primaryLoader);
-        if (latestSecondary != null && latestSecondary != jar.spiderLoader) {
-            jar.spiderLoader = latestSecondary;
-            syncProxyBridge(latestSecondary);
-        }
-        syncProxyBridge(jar.primaryLoader);
-        if (jar.spiderLoader != jar.primaryLoader) {
-            syncProxyBridge(jar.spiderLoader);
-        }
+        Object lock = sourceInitLocks.computeIfAbsent(sourceId, k -> new Object());
+        synchronized (lock) {
+            // Re-check secondary loader in case Init populated it asynchronously.
+            ClassLoader latestSecondary = extractSecondaryLoader(jar.primaryLoader);
+            if (latestSecondary != null && latestSecondary != jar.spiderLoader) {
+                jar.spiderLoader = latestSecondary;
+                syncProxyBridge(latestSecondary);
+            }
+            syncProxyBridge(jar.primaryLoader);
+            if (jar.spiderLoader != jar.primaryLoader) {
+                syncProxyBridge(jar.spiderLoader);
+            }
 
-        Class<?> clazz = loadSpiderClass(jar, resolvedClass);
-        Object instance = clazz.getDeclaredConstructor().newInstance();
-        injectSiteKeyAndApi(clazz, instance, sourceId);
-        invokeSpiderInit(clazz, instance, ext == null ? "" : ext);
+            Class<?> clazz = loadSpiderClass(jar, resolvedClass);
+            Object instance = clazz.getDeclaredConstructor().newInstance();
+            injectSiteKeyAndApi(clazz, instance, sourceId);
+            invokeSpiderInit(clazz, instance, ext == null ? "" : ext);
 
-        SpiderEntry entry = new SpiderEntry(sourceId, jar, resolvedClass, instance);
-        SpiderEntry prev = spiderMap.put(sourceId, entry);
-        if (prev != null) destroyInstanceQuietly(prev.instance);
-        touchRecentSource(sourceId);
-        return entry;
+            SpiderEntry entry = new SpiderEntry(sourceId, jar, resolvedClass, instance);
+            SpiderEntry prev = spiderMap.put(sourceId, entry);
+            if (prev != null) destroyInstanceQuietly(prev.instance);
+            touchRecentSource(sourceId);
+            return entry;
+        }
     }
 
     String home(String sourceId, boolean filter) throws Exception {
@@ -328,57 +333,63 @@ final class SpiderRuntimeBridge {
         return entry;
     }
 
-    private synchronized LoadedJar getOrLoadJar(String jarUrl, String jarMd5, Map<String, String> headers) throws Exception {
+    private LoadedJar getOrLoadJar(String jarUrl, String jarMd5, Map<String, String> headers) throws Exception {
         String key = sha256Hex(jarUrl + "\0" + (jarMd5 == null ? "" : jarMd5.toLowerCase(Locale.ROOT)));
         LoadedJar existing = jarMap.get(key);
         if (existing != null && existing.jarFile.isFile()) return existing;
 
-        File cached = new File(jarCacheDir, key + ".jar");
-        if (!cached.isFile() || cached.length() < 22) {
-            byte[] raw = downloadBytes(jarUrl, headers);
-            // TVBox configs often leave stale ;md5; values after upstream jar updates;
-            // strip wrapper bytes cleanly without hard-failing on stale config MD5 hints.
-            byte[] cleanZip = JarArchiveExtractor.extractZipPayload(raw, null);
-            File tmp = new File(jarCacheDir, key + ".tmp");
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                fos.write(cleanZip);
-                fos.flush();
-            }
-            if (cached.exists()) {
-                cached.setWritable(true);
-                cached.delete();
-            }
-            if (!tmp.renameTo(cached)) {
-                throw new IOException("Failed to stage cached JAR file");
-            }
-        }
-        // Extract bundled lib/<abi>/*.so if present inside the JAR so DexClassLoader can load them.
-        File extractedNativeDir = extractMatchingNativeLibs(cached, key);
-        // Android 14+ (API 34+) requires files passed to DexClassLoader to be read-only.
-        cached.setWritable(false);
-        File perJarOpt = new File(dexOptDir, key);
-        perJarOpt.mkdirs();
+        Object jarLock = jarLoadLocks.computeIfAbsent(key, k -> new Object());
+        synchronized (jarLock) {
+            existing = jarMap.get(key);
+            if (existing != null && existing.jarFile.isFile()) return existing;
 
-        String hostNativeDir = appContext.getApplicationInfo().nativeLibraryDir;
-        String libSearchPath = extractedNativeDir != null
-            ? extractedNativeDir.getAbsolutePath() + File.pathSeparator + hostNativeDir
-            : hostNativeDir;
+            File cached = new File(jarCacheDir, key + ".jar");
+            if (!cached.isFile() || cached.length() < 22) {
+                byte[] raw = downloadBytes(jarUrl, headers);
+                // TVBox configs often leave stale ;md5; values after upstream jar updates;
+                // strip wrapper bytes cleanly without hard-failing on stale config MD5 hints.
+                byte[] cleanZip = JarArchiveExtractor.extractZipPayload(raw, null);
+                File tmp = new File(jarCacheDir, key + ".tmp");
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                    fos.write(cleanZip);
+                    fos.flush();
+                }
+                if (cached.exists()) {
+                    cached.setWritable(true);
+                    cached.delete();
+                }
+                if (!tmp.renameTo(cached)) {
+                    throw new IOException("Failed to stage cached JAR file");
+                }
+            }
+            // Extract bundled lib/<abi>/*.so if present inside the JAR so DexClassLoader can load them.
+            File extractedNativeDir = extractMatchingNativeLibs(cached, key);
+            // Android 14+ (API 34+) requires files passed to DexClassLoader to be read-only.
+            cached.setWritable(false);
+            File perJarOpt = new File(dexOptDir, key);
+            perJarOpt.mkdirs();
 
-        DexClassLoader primaryLoader = new DexClassLoader(
-            cached.getAbsolutePath(),
-            perJarOpt.getAbsolutePath(),
-            libSearchPath,
-            appContext.getClassLoader()
-        );
-        syncProxyBridge(primaryLoader);
-        invokeJarGlobalInit(primaryLoader);
-        ClassLoader secondaryLoader = extractSecondaryLoader(primaryLoader);
-        if (secondaryLoader != null && secondaryLoader != primaryLoader) {
-            syncProxyBridge(secondaryLoader);
+            String hostNativeDir = appContext.getApplicationInfo().nativeLibraryDir;
+            String libSearchPath = extractedNativeDir != null
+                ? extractedNativeDir.getAbsolutePath() + File.pathSeparator + hostNativeDir
+                : hostNativeDir;
+
+            DexClassLoader primaryLoader = new DexClassLoader(
+                cached.getAbsolutePath(),
+                perJarOpt.getAbsolutePath(),
+                libSearchPath,
+                appContext.getClassLoader()
+            );
+            syncProxyBridge(primaryLoader);
+            invokeJarGlobalInit(primaryLoader);
+            ClassLoader secondaryLoader = extractSecondaryLoader(primaryLoader);
+            if (secondaryLoader != null && secondaryLoader != primaryLoader) {
+                syncProxyBridge(secondaryLoader);
+            }
+            LoadedJar loaded = new LoadedJar(key, primaryLoader, secondaryLoader, cached);
+            jarMap.put(key, loaded);
+            return loaded;
         }
-        LoadedJar loaded = new LoadedJar(key, primaryLoader, secondaryLoader, cached);
-        jarMap.put(key, loaded);
-        return loaded;
     }
 
     private File extractMatchingNativeLibs(File jarFile, String key) {

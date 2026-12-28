@@ -124,4 +124,11 @@ impl ImageCacheProtocol {
     pub fn disk_root(&self) -> &Path {
         &self.disk_root
     }
+
+    pub fn clear_l1(&self) {
+        if let Ok(mut guard) = self.l1.lock() {
+            guard.entries.clear();
+            guard.bytes = 0;
+        }
+    }
 }
