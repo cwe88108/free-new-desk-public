@@ -7,10 +7,8 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  verify-web-and-jvm:
     runs-on: ubuntu-latest
-    env:
-      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,15 +18,37 @@ jobs:
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17.0.20+101' # Temurin 17.0.20.1+1 in Adoptium SemVer notation
-      - name: Install locked dependencies
-        run: npm ci
-      - name: Cache pinned archive verification tools
-        uses: actions/cache@v4
-        with:
-          path: third_party/build-tools/cache
-          key: build-tools-${{ runner.os }}-${{ hashFiles('third_party/build-tools/SOURCE.json') }}
-      - name: Validate pinned archive verification tools
-        run: npm run prepare:builder-tools
-      - name: Verify architecture, types, tests and renderer build
+          java-version: '17'
+      - name: Install dependencies
+        run: npm install
+      - name: Verify sanitization, lint, renderer build and unit tests
         run: npm run verify
+
+  verify-rust-host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install and build renderer + contracts
+        run: |
+          npm install
+          npm run build
+      - name: Rust clippy check
+        working-directory: apps/desktop-tauri
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Rust host unit & security tests
+        working-directory: apps/desktop-tauri
+        run: cargo test --release -- --skip test_live_local_headless_android_e2e

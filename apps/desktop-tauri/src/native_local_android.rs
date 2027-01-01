@@ -1,7 +1,8 @@
 use crate::db::AppDatabase;
 use crate::native_companion::{CompanionConfig, NativeCompanionService};
 use crate::native_local_android_installer::{
-    extract_zip_safely, is_safe_managed_cleanup_dir, query_free_space_gb, LocalAndroidInstaller,
+    extract_zip_safely, is_safe_managed_cleanup_dir, query_free_space_gb, write_managed_marker,
+    LocalAndroidInstaller, MANAGED_MARKER_FILE,
 };
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -63,6 +64,8 @@ pub struct NativeLocalAndroidService {
     managed: Arc<Mutex<Option<ManagedEmulator>>>,
     op_lock: Arc<Mutex<()>>,
     installer: Arc<LocalAndroidInstaller>,
+    health_http: reqwest::Client,
+    last_clock_sync_at: Arc<Mutex<Option<Instant>>>,
 }
 
 impl NativeLocalAndroidService {
@@ -72,6 +75,12 @@ impl NativeLocalAndroidService {
         user_data_dir: PathBuf,
     ) -> Self {
         let default_dir = Self::default_install_dir_for(&user_data_dir);
+        let health_http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(1200))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             db,
             companion,
@@ -79,7 +88,38 @@ impl NativeLocalAndroidService {
             managed: Arc::new(Mutex::new(None)),
             op_lock: Arc::new(Mutex::new(())),
             installer: Arc::new(LocalAndroidInstaller::new(default_dir)),
+            health_http,
+            last_clock_sync_at: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[cfg(windows)]
+    fn encode_ps_utf16le_base64(script: &str) -> String {
+        let utf16: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        base64::engine::general_purpose::STANDARD.encode(utf16)
+    }
+
+    #[cfg(windows)]
+    fn validate_safe_windows_exe_path(path: &Path) -> Result<String, String> {
+        let resolved = if path.is_file() {
+            path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let mut s = resolved.to_string_lossy().into_owned();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
+        if s.is_empty() || !s.to_ascii_lowercase().ends_with(".exe") {
+            return Err(format!("无效的模拟器可执行路径：{}", path.display()));
+        }
+        if s.chars().any(|c| matches!(c, '\r' | '\n' | '\0' | '"' | '\'' | '%' | '&' | '|' | '<' | '>' | '$' | '`' | ';')) {
+            return Err("安全保护：路径包含非法控制或脚本注入字符".into());
+        }
+        Ok(s)
     }
 
     fn default_install_dir_for(user_data_dir: &Path) -> PathBuf {
@@ -232,9 +272,17 @@ impl NativeLocalAndroidService {
     }
 
     fn avd_storage_dir_for(&self, avd_name: &str) -> PathBuf {
+        let legacy_d = PathBuf::from(r"D:\FreeNewDesk\android-avd").join(format!("{avd_name}.avd"));
+        if legacy_d.is_dir() {
+            return legacy_d;
+        }
+        let install = self.install_dir();
+        if let Some(parent) = install.parent() {
+            return parent.join("android-avd").join(format!("{avd_name}.avd"));
+        }
         let d_drive = Path::new(r"D:\");
         if d_drive.is_dir() {
-            PathBuf::from(r"D:\FreeNewDesk\android-avd").join(format!("{avd_name}.avd"))
+            legacy_d
         } else {
             self.user_data_dir
                 .join("android-avd")
@@ -530,13 +578,13 @@ impl NativeLocalAndroidService {
         Self::find_managed_avd_processes().await
     }
 
-    async fn probe_local_companion_health() -> Option<Option<i64>> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(1200))
-            .build()
+    async fn probe_local_companion_health(&self) -> Option<Option<i64>> {
+        let resp = self
+            .health_http
+            .get("http://127.0.0.1:18765/health")
+            .send()
+            .await
             .ok()?;
-        let resp = client.get("http://127.0.0.1:18765/health").send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -618,19 +666,25 @@ impl NativeLocalAndroidService {
             None => (String::new(), if sdk.is_some() { "ready" } else { "unavailable" }),
         };
         let (healthy, health_detail) = if running {
-            if let Some(guest_epoch_ms_opt) = Self::probe_local_companion_health().await {
+            if let Some(guest_epoch_ms_opt) = self.probe_local_companion_health().await {
+                // Keep status() read-only and non-disruptive: at most throttle-sync guest clock
+                // if drift > 30s without ever wiping active spider caches mid-browsing.
                 if mode == "headless-avd" && !active_serial.is_empty() {
                     if let Some(guest_epoch_ms) = guest_epoch_ms_opt {
                         let host_epoch_ms = chrono::Utc::now().timestamp_millis();
                         let drift_secs = (host_epoch_ms - guest_epoch_ms).abs() / 1000;
                         if drift_secs > 30 {
-                            let _ = self.sync_headless_clock_and_timezone(&adb_exe, &active_serial).await;
-                            if drift_secs > 300 {
-                                self.companion.clear_initialized_spiders().await;
-                                let cfg = self.companion.read_config();
-                                if cfg.enabled && !cfg.token.is_empty() {
-                                    let _ = self.companion.rpc(&cfg, json!({ "method": "spider/clearCache" }), 5_000).await;
+                            let should_sync = {
+                                let mut last = self.last_clock_sync_at.lock().await;
+                                if last.map(|t| t.elapsed() >= Duration::from_secs(60)).unwrap_or(true) {
+                                    *last = Some(Instant::now());
+                                    true
+                                } else {
+                                    false
                                 }
+                            };
+                            if should_sync {
+                                let _ = self.sync_headless_clock_and_timezone(&adb_exe, &active_serial).await;
                             }
                         }
                     }
@@ -695,7 +749,7 @@ impl NativeLocalAndroidService {
 
     pub async fn install_start(&self, params: &Value) -> Result<Value, String> {
         if let Some(dir) = params.get("installDir").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = self.db.set_setting(SETTING_INSTALL_DIR, dir, &Self::now_iso());
+            let _ = self.set_install_dir(dir).await?;
         }
         let dir = self.install_dir();
         self.installer.start_install(dir).await
@@ -748,9 +802,13 @@ impl NativeLocalAndroidService {
             let dest = self.install_dir();
             let p_clone = p.clone();
             let dest_clone = dest.clone();
-            tokio::task::spawn_blocking(move || extract_zip_safely(&p_clone, &dest_clone))
-                .await
-                .map_err(|e| format!("离线包解压任务异常：{e}"))??;
+            tokio::task::spawn_blocking(move || {
+                extract_zip_safely(&p_clone, &dest_clone)?;
+                let _ = write_managed_marker(&dest_clone);
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(|e| format!("离线包解压任务异常：{e}"))??;
             let st = self.status().await;
             return Ok(json!({
                 "ok": true,
@@ -791,11 +849,23 @@ impl NativeLocalAndroidService {
         let mut removed: Vec<String> = Vec::new();
         let managed_sdk = self.install_dir();
         if managed_sdk.exists() {
-            if !is_safe_managed_cleanup_dir(&managed_sdk, &managed_sdk) {
+            let default_dir = Self::default_install_dir_for(&self.user_data_dir);
+            let app_data_default = self.user_data_dir.join("android-sdk");
+            let has_marker = managed_sdk.join(MANAGED_MARKER_FILE).is_file();
+            let is_known_default = is_safe_managed_cleanup_dir(&managed_sdk, &default_dir)
+                || is_safe_managed_cleanup_dir(&managed_sdk, &app_data_default);
+            if !is_safe_managed_cleanup_dir(&managed_sdk, &managed_sdk) || (!has_marker && !is_known_default) {
                 return Err(format!(
-                    "安全保护：拒绝清理非托管外部目录 {}（仅允许清理软件托管目录）。",
+                    "安全保护：拒绝清理非托管或无托管标记的目录 {}（仅允许清理软件托管目录）。",
                     managed_sdk.display()
                 ));
+            }
+            // Stop adb daemon started from managed platform-tools so adb.exe lock is released cleanly.
+            let managed_adb = managed_sdk.join("platform-tools").join("adb.exe");
+            if managed_adb.is_file() {
+                let adb_str = managed_adb.to_string_lossy().into_owned();
+                let _ = Self::run_cmd(&adb_str, &["kill-server"], 4_000).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
             }
             std::fs::remove_dir_all(&managed_sdk)
                 .map_err(|e| format!("清理托管 SDK 目录失败（请确认无残留进程占用）：{e}"))?;
@@ -829,23 +899,23 @@ impl NativeLocalAndroidService {
     pub async fn enable_whpx(&self) -> Result<Value, String> {
         #[cfg(windows)]
         {
+            let ps_script = "$p = Start-Process -FilePath 'dism.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('/online','/enable-feature','/featurename:HypervisorPlatform','/all','/norestart'); if ($null -eq $p) { exit 1 }; exit $p.ExitCode";
+            let encoded = Self::encode_ps_utf16le_base64(ps_script);
             let (code, stdout, stderr) = Self::run_cmd(
                 "powershell.exe",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    "Start-Process dism.exe -Verb RunAs -Wait -ArgumentList '/online /enable-feature /featurename:HypervisorPlatform /all /norestart'",
-                ],
+                &["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded],
                 120_000,
             )
             .await?;
-            if code != 0 {
+            // dism returns 0 (success) or 3010 (ERROR_SUCCESS_REBOOT_REQUIRED)
+            if code != 0 && code != 3010 {
                 let msg = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
-                return Err(format!("开启 WHPX 未完成（可能已取消 UAC 授权）：{msg}"));
+                return Err(format!("开启 WHPX 未完成（退出码 {code}，可能已取消 UAC 授权）：{msg}"));
             }
             let st = self.status().await;
             Ok(json!({
                 "ok": true,
+                "rebootRequired": code == 3010,
                 "status": st,
                 "message": "已提交开启 Windows 虚拟机监控程序平台（WHPX），如首次开启请重启电脑使硬件虚拟化生效。"
             }))
@@ -861,33 +931,40 @@ impl NativeLocalAndroidService {
         {
             let sdk = self.discover_sdk();
             let (headless, gui) = self.resolve_qemu_binaries(sdk.as_ref());
-            let bat = std::env::temp_dir().join(format!("fnd_fw_{}.cmd", uuid::Uuid::new_v4().simple()));
-            let script = format!(
-                "@echo off\r\n\
-                 netsh advfirewall firewall delete rule name=\"Android Emulator Headless Localhost In\" >nul 2>&1\r\n\
-                 netsh advfirewall firewall delete rule name=\"Android Emulator Headless Localhost Out\" >nul 2>&1\r\n\
-                 netsh advfirewall firewall delete rule name=\"Android Emulator Localhost In\" >nul 2>&1\r\n\
-                 netsh advfirewall firewall delete rule name=\"Android Emulator Localhost Out\" >nul 2>&1\r\n\
-                 netsh advfirewall firewall add rule name=\"Android Emulator Headless Localhost In\" dir=in action=allow protocol=TCP remoteip=127.0.0.1 program=\"{}\" profile=any\r\n\
-                 netsh advfirewall firewall add rule name=\"Android Emulator Headless Localhost Out\" dir=out action=allow protocol=TCP remoteip=127.0.0.1 program=\"{}\" profile=any\r\n\
-                 netsh advfirewall firewall add rule name=\"Android Emulator Localhost In\" dir=in action=allow protocol=TCP remoteip=127.0.0.1 program=\"{}\" profile=any\r\n\
-                 netsh advfirewall firewall add rule name=\"Android Emulator Localhost Out\" dir=out action=allow protocol=TCP remoteip=127.0.0.1 program=\"{}\" profile=any\r\n",
-                headless.display(),
-                headless.display(),
-                gui.display(),
-                gui.display(),
+            let headless_str = Self::validate_safe_windows_exe_path(&headless)?;
+            let gui_str = Self::validate_safe_windows_exe_path(&gui)?;
+
+            // Build elevated PowerShell script using EncodedCommand (zero %TEMP% .cmd files, zero cmd.exe /c).
+            let inner_ps = format!(
+                "$ErrorActionPreference = 'Stop'\n\
+                 $headless = '{headless_str}'\n\
+                 $gui = '{gui_str}'\n\
+                 $names = @('Android Emulator Headless Localhost In','Android Emulator Headless Localhost Out','Android Emulator Localhost In','Android Emulator Localhost Out')\n\
+                 foreach ($n in $names) {{ & netsh.exe advfirewall firewall delete rule name=\"$n\" | Out-Null }}\n\
+                 & netsh.exe advfirewall firewall add rule name='Android Emulator Headless Localhost In' dir=in action=allow protocol=TCP remoteip=127.0.0.1 program=\"$headless\" profile=any | Out-Null\n\
+                 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+                 & netsh.exe advfirewall firewall add rule name='Android Emulator Headless Localhost Out' dir=out action=allow protocol=TCP remoteip=127.0.0.1 program=\"$headless\" profile=any | Out-Null\n\
+                 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+                 & netsh.exe advfirewall firewall add rule name='Android Emulator Localhost In' dir=in action=allow protocol=TCP remoteip=127.0.0.1 program=\"$gui\" profile=any | Out-Null\n\
+                 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+                 & netsh.exe advfirewall firewall add rule name='Android Emulator Localhost Out' dir=out action=allow protocol=TCP remoteip=127.0.0.1 program=\"$gui\" profile=any | Out-Null\n\
+                 exit $LASTEXITCODE"
             );
-            std::fs::write(&bat, script).map_err(|e| format!("写入临时防火墙脚本失败：{e}"))?;
-            let ps_arg = format!(
-                "Start-Process cmd.exe -Verb RunAs -Wait -ArgumentList '/c \"{}\"'",
-                bat.display()
+            let inner_encoded = Self::encode_ps_utf16le_base64(&inner_ps);
+            let outer_ps = format!(
+                "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{inner_encoded}'); if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode"
             );
-            let res = Self::run_cmd("powershell.exe", &["-NoProfile", "-Command", &ps_arg], 60_000).await;
-            let _ = std::fs::remove_file(&bat);
-            let (code, stdout, stderr) = res?;
+            let outer_encoded = Self::encode_ps_utf16le_base64(&outer_ps);
+
+            let (code, stdout, stderr) = Self::run_cmd(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-EncodedCommand", &outer_encoded],
+                60_000,
+            )
+            .await?;
             if code != 0 {
                 let msg = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
-                return Err(format!("防火墙规则配置未完成（可能已取消 UAC 授权）：{msg}"));
+                return Err(format!("防火墙规则配置未完成（退出码 {code}，可能已取消 UAC 授权）：{msg}"));
             }
             let st = self.status().await;
             Ok(json!({
@@ -952,7 +1029,10 @@ impl NativeLocalAndroidService {
             }
             let (avd_name, port) = self.pick_available_avd_slot(&procs.zombie_ports)?;
             let target_serial = format!("emulator-{port}");
-            let _ = self.ensure_managed_avd_for(&sdk, avd_name, memory_mb)?;
+            let avd_dir = self.ensure_managed_avd_for(&sdk, avd_name, memory_mb)?;
+            if force_cold_boot {
+                let _ = std::fs::remove_dir_all(avd_dir.join("snapshots").join("default_boot"));
+            }
 
             // Launch headless emulator on chosen clean port with hard memory cap
             let mut cmd = Command::new(&sdk.emulator_exe);
@@ -1021,7 +1101,7 @@ impl NativeLocalAndroidService {
         // 1.5 Ensure headless AVD has active eth0 SLiRP route + Android dnsresolver DNS
         // and exact host UTC clock (Quick Boot snapshots / host sleep freeze guest time,
         // breaking timestamp-signed spiders such as Amns/AppV7/Rbys/JinPai and CDN auth keys).
-        let mut clock_drift_secs = 0i64;
+        let mut clock_drift_secs: Option<i64> = None;
         if mode == "headless-avd" {
             self.ensure_headless_eth0_network(&adb_exe, &serial).await;
             clock_drift_secs = self.sync_headless_clock_and_timezone(&adb_exe, &serial).await;
@@ -1093,7 +1173,7 @@ impl NativeLocalAndroidService {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes())[..32].to_string()
         };
 
-        if clock_drift_secs > 120 {
+        if clock_drift_secs.unwrap_or(0) > 120 {
             // If guest time jumped by >2 minutes (e.g. Quick Boot snapshot or sleep resume),
             // force-restart companion so JAR global Init.init() re-authenticates with accurate time.
             let _ = Self::run_cmd(
@@ -1203,27 +1283,34 @@ impl NativeLocalAndroidService {
         }
     }
 
-    fn host_iana_timezone_hint() -> &'static str {
+    fn host_iana_timezone_hint() -> String {
         let offset_secs = chrono::Local::now().offset().local_minus_utc();
         match offset_secs {
-            28_800 => "Asia/Shanghai",
-            32_400 => "Asia/Tokyo",
-            0 => "UTC",
-            _ => "Asia/Shanghai",
+            28_800 => "Asia/Shanghai".to_string(),
+            32_400 => "Asia/Tokyo".to_string(),
+            0 => "UTC".to_string(),
+            s if s % 3600 == 0 => {
+                let hours = s / 3600;
+                // POSIX Etc/GMT sign convention is inverted (UTC+8 => Etc/GMT-8)
+                if hours > 0 {
+                    format!("Etc/GMT-{hours}")
+                } else {
+                    format!("Etc/GMT+{}", -hours)
+                }
+            }
+            _ => "Asia/Shanghai".to_string(),
         }
     }
 
     /// Synchronizes guest Android UTC clock and timezone to match the Windows host.
-    /// Returns the absolute clock drift in seconds observed prior to syncing.
-    async fn sync_headless_clock_and_timezone(&self, adb_exe: &str, serial: &str) -> i64 {
+    /// Returns `Some(abs_drift_secs)` when observed, or `None` if probing guest clock failed.
+    async fn sync_headless_clock_and_timezone(&self, adb_exe: &str, serial: &str) -> Option<i64> {
         let host_now = chrono::Utc::now();
         let guest_secs = Self::run_cmd(adb_exe, &["-s", serial, "shell", "date +%s"], 4_000)
             .await
             .ok()
             .and_then(|(c, out, _)| if c == 0 { out.trim().parse::<i64>().ok() } else { None });
-        let drift_secs = guest_secs
-            .map(|g| (host_now.timestamp() - g).abs())
-            .unwrap_or(999_999);
+        let drift_secs = guest_secs.map(|g| (host_now.timestamp() - g).abs());
         let tz = Self::host_iana_timezone_hint();
         let cur_tz = Self::run_cmd(
             adb_exe,
@@ -1235,14 +1322,14 @@ impl NativeLocalAndroidService {
         .map(|(_, out, _)| out.trim().to_string())
         .unwrap_or_default();
 
-        if drift_secs <= 15 && cur_tz == tz {
+        if drift_secs.map(|d| d <= 15).unwrap_or(false) && cur_tz == tz {
             return drift_secs;
         }
 
         Self::ensure_adbd_root(adb_exe, serial).await;
         let utc_stamp = chrono::Utc::now().format("%m%d%H%M%Y.%S").to_string();
         let script = format!(
-            "date -u {utc_stamp} >/dev/null 2>&1 || true; setprop persist.sys.timezone {tz} >/dev/null 2>&1 || true"
+            "date -u {utc_stamp} >/dev/null 2>&1 || true; setprop persist.sys.timezone {tz} >/dev/null 2>&1 || true; service call alarm 3 s16 {tz} >/dev/null 2>&1 || true"
         );
         let _ = Self::run_cmd(adb_exe, &["-s", serial, "shell", &script], 6_000).await;
         drift_secs
@@ -1594,36 +1681,61 @@ impl NativeLocalAndroidService {
 
     pub fn shutdown_sync(&self) {
         let mut child_opt = self.managed.try_lock().ok().and_then(|mut g| g.take());
-        let serial = child_opt
-            .as_ref()
-            .map(|m| m.serial.clone())
-            .unwrap_or_else(|| MANAGED_EMU_SERIAL.to_string());
         let adb_exe = self
             .discover_sdk()
             .map(|s| s.adb_exe.to_string_lossy().into_owned())
             .unwrap_or_else(|| "adb".to_string());
 
-        let mut cmd = std::process::Command::new(&adb_exe);
-        cmd.args(["-s", &serial, "emu", "kill"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+        // Gracefully signal all 4 managed emulator slots (plus tracked serial if distinct) concurrently
+        // without blocking UI exit longer than ~2.5s.
+        let mut serials: Vec<String> = MANAGED_SLOTS
+            .iter()
+            .map(|&(_, port)| format!("emulator-{port}"))
+            .collect();
+        if let Some(ref m) = child_opt {
+            if !serials.contains(&m.serial) {
+                serials.insert(0, m.serial.clone());
+            }
         }
-        let _ = cmd.status();
+        let mut kill_procs = Vec::new();
+        for ser in &serials {
+            let mut cmd = std::process::Command::new(&adb_exe);
+            cmd.args(["-s", ser, "emu", "kill"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            if let Ok(p) = cmd.spawn() {
+                kill_procs.push(p);
+            }
+        }
 
+        let deadline = Instant::now() + Duration::from_millis(2500);
         if let Some(ref mut m) = child_opt {
-            let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = m.child.try_wait() {
+                    for mut p in kill_procs {
+                        let _ = p.kill();
+                    }
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(150));
             }
             let _ = m.child.start_kill();
+        } else {
+            while Instant::now() < deadline {
+                if kill_procs.iter_mut().all(|p| matches!(p.try_wait(), Ok(Some(_)))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+        for mut p in kill_procs {
+            let _ = p.kill();
         }
         #[cfg(windows)]
         {
@@ -1631,14 +1743,15 @@ impl NativeLocalAndroidService {
             let ps = format!(
                 "Get-CimInstance Win32_Process -Filter \"Name LIKE 'qemu%' OR Name LIKE 'emulator%'\" -EA SilentlyContinue | Where-Object {{ $_.CommandLine -like '*{MANAGED_AVD_NAME}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }}"
             );
+            let encoded = Self::encode_ps_utf16le_base64(&ps);
             let mut kill_cmd = std::process::Command::new("powershell.exe");
             kill_cmd
-                .args(["-NoProfile", "-Command", &ps])
+                .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(0x0800_0000);
-            let _ = kill_cmd.status();
+            let _ = kill_cmd.spawn();
         }
     }
 }
@@ -1879,6 +1992,65 @@ Action:                               Allow\r\n";
         println!("[E2E] running status = running={} healthy={} pid={}", st_running["running"], st_running["healthy"], st_running["pid"]);
         assert_eq!(st_running["running"], true);
         assert_eq!(st_running["healthy"], true);
+
+        // Security negative checks against the live hardened Companion HTTP server
+        let active_token = db
+            .get_setting("androidCompanion.token")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        assert!(!active_token.is_empty(), "paired companion token must be persisted");
+        let stream_ticket = crate::native_companion::derive_stream_ticket(&active_token);
+        assert!(!stream_ticket.is_empty() && stream_ticket != active_token);
+
+        let sec_http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let unauth_proxy = sec_http
+            .get("http://127.0.0.1:18765/proxy?do=wex")
+            .send()
+            .await
+            .expect("unauth proxy request");
+        println!("[E2E-SEC] unauth /proxy?do=wex -> HTTP {}", unauth_proxy.status().as_u16());
+        assert_eq!(unauth_proxy.status().as_u16(), 401);
+
+        let ticket_rpc = sec_http
+            .post("http://127.0.0.1:18765/rpc")
+            .header("Authorization", format!("Bearer {stream_ticket}"))
+            .json(&json!({ "method": "dialog/snapshot" }))
+            .send()
+            .await
+            .expect("ticket rpc request");
+        println!("[E2E-SEC] streamTicket /rpc -> HTTP {}", ticket_rpc.status().as_u16());
+        assert_eq!(ticket_rpc.status().as_u16(), 401);
+
+        let auth_health = sec_http
+            .get("http://127.0.0.1:18765/health")
+            .header("Authorization", format!("Bearer {active_token}"))
+            .send()
+            .await
+            .expect("auth health request");
+        assert_eq!(auth_health.status().as_u16(), 200);
+        assert!(
+            auth_health.headers().get("access-control-allow-origin").is_none(),
+            "wildcard CORS header must be removed"
+        );
+        println!("[E2E-SEC] auth /health -> HTTP 200 with no Access-Control-Allow-Origin");
+
+        // Optional external live source verification hook (keeps private test sources out of repo)
+        if let Ok(script) = std::env::var("FND_LIVE_VERIFY_SCRIPT") {
+            if !script.trim().is_empty() {
+                let status = tokio::process::Command::new("node")
+                    .arg(&script)
+                    .env("FND_VERIFY_TOKEN", &active_token)
+                    .status()
+                    .await
+                    .expect("run live verify script");
+                assert!(status.success(), "external live verification script failed");
+            }
+        }
 
         // Verify restart() cleanly stops and restarts healthy instance
         let restart_t = Instant::now();

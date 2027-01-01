@@ -166,6 +166,7 @@ struct ParsedChannel {
     name: String,
     url: String,
     urls: Vec<String>,
+    routes: Vec<(String, HashMap<String, String>)>,
     group: String,
     headers: HashMap<String, String>,
     logo: Option<String>,
@@ -185,15 +186,19 @@ fn add_channel(
         return;
     }
     let mut urls = Vec::new();
+    let mut routes: Vec<(String, HashMap<String, String>)> = Vec::new();
     let mut seen = HashSet::new();
-    let mut headers = extra_headers.clone();
+    let mut merged_headers = extra_headers.clone();
     for raw in raw_urls {
         for (u, h) in expand_routes(raw) {
-            if seen.insert(u.clone()) {
-                urls.push(u);
-            }
+            let mut route_headers = extra_headers.clone();
             for (k, v) in h {
-                headers.insert(k, v);
+                merged_headers.entry(k.clone()).or_insert_with(|| v.clone());
+                route_headers.insert(k, v);
+            }
+            if seen.insert(u.clone()) {
+                urls.push(u.clone());
+                routes.push((u, route_headers));
             }
         }
     }
@@ -205,8 +210,9 @@ fn add_channel(
         name: name.to_string(),
         url: primary,
         urls,
+        routes,
         group: group.to_string(),
-        headers,
+        headers: merged_headers,
         logo: logo.filter(|s| !s.is_empty()),
         tvg_id: tvg_id.filter(|s| !s.is_empty()),
     });
@@ -222,13 +228,14 @@ fn group_channels(channels: Vec<ParsedChannel>) -> Vec<Value> {
         };
         if let Some(existing) = merged_map.get_mut(&key) {
             let mut seen: HashSet<String> = existing.urls.iter().cloned().collect();
-            for u in ch.urls {
+            for (u, rh) in ch.routes {
                 if seen.insert(u.clone()) {
-                    existing.urls.push(u);
+                    existing.urls.push(u.clone());
+                    existing.routes.push((u, rh));
                 }
             }
             for (k, v) in ch.headers {
-                existing.headers.insert(k, v);
+                existing.headers.entry(k).or_insert(v);
             }
             if existing.logo.is_none() {
                 existing.logo = ch.logo;
@@ -256,6 +263,22 @@ fn group_channels(channels: Vec<ParsedChannel>) -> Vec<Value> {
                 "urls".into(),
                 Value::Array(ch.urls.into_iter().map(Value::String).collect()),
             );
+        }
+        let routes_json: Vec<Value> = ch
+            .routes
+            .into_iter()
+            .map(|(u, rh)| {
+                let mut r = Map::new();
+                r.insert("url".into(), Value::String(u));
+                if !rh.is_empty() {
+                    let hm: Map<String, Value> = rh.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+                    r.insert("headers".into(), Value::Object(hm));
+                }
+                Value::Object(r)
+            })
+            .collect();
+        if routes_json.len() > 1 || routes_json.iter().any(|r| r.get("headers").is_some()) {
+            obj.insert("routes".into(), Value::Array(routes_json));
         }
         obj.insert("group".into(), Value::String(ch.group.clone()));
         if !ch.headers.is_empty() {
@@ -320,6 +343,25 @@ pub fn parse_live_playlist(input: &str) -> Vec<Value> {
     parse_live_txt(&normalized)
 }
 
+fn parse_extinf_title(line: &str) -> String {
+    let mut in_quotes = false;
+    let mut comma_pos = None;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                comma_pos = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    comma_pos
+        .and_then(|pos| line.get(pos + 1..))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
 fn parse_live_m3u(input: &str) -> Vec<Value> {
     let mut channels = Vec::new();
     let mut meta: HashMap<String, String> = HashMap::new();
@@ -338,7 +380,7 @@ fn parse_live_m3u(input: &str) -> Vec<Value> {
                     meta.insert(k.as_str().to_string(), v.as_str().to_string());
                 }
             }
-            title = line.rsplit_once(',').map(|(_, t)| t.trim().to_string()).unwrap_or_default();
+            title = parse_extinf_title(line);
             continue;
         }
         if let Some(cap) = vlc_opt_re().captures(line) {
@@ -380,10 +422,11 @@ fn parse_live_m3u(input: &str) -> Vec<Value> {
             let logo = meta.get("tvg-logo").cloned();
             let tvg_id = meta.get("tvg-id").cloned();
             add_channel(&mut channels, &name, &[line.to_string()], &group, logo, tvg_id, &headers);
-            meta.clear();
-            headers.clear();
-            title.clear();
         }
+        // Reset per-entry state even when a non-comment line uses an unsupported protocol so headers never bleed.
+        meta.clear();
+        headers.clear();
+        title.clear();
     }
     group_channels(channels)
 }
@@ -504,7 +547,8 @@ fn format_xmltv_date(value: &str) -> String {
     let s = &cap[6];
     let base = format!("{y}-{m}-{d}T{h}:{min}:{s}");
     match cap.get(7).map(|z| z.as_str()) {
-        None | Some("Z") => format!("{base}Z"),
+        None => format!("{base}+08:00"),
+        Some("Z") => format!("{base}Z"),
         Some(zone) if zone.len() == 5 => format!("{base}{}:{}", &zone[..3], &zone[3..]),
         Some(zone) => format!("{base}{zone}"),
     }
@@ -530,6 +574,28 @@ pub fn parse_xmltv_bytes(raw: &[u8]) -> Result<Vec<Value>, String> {
     };
 
     let doc = roxmltree::Document::parse(&xml_str).map_err(|e| format!("EPG XML parse error: {e}"))?;
+    // Map XMLTV <channel id="..."><display-name>...</display-name></channel> aliases for numeric IDs.
+    let mut channel_display_names: HashMap<String, String> = HashMap::new();
+    for node in doc.descendants() {
+        if node.is_element() && node.tag_name().name().eq_ignore_ascii_case("channel") {
+            let cid = node.attribute("id").unwrap_or("").trim();
+            if cid.is_empty() {
+                continue;
+            }
+            for child in node.children().filter(|c| c.is_element()) {
+                if child.tag_name().name().eq_ignore_ascii_case("display-name") {
+                    let dn = child.text().unwrap_or("").trim();
+                    if !dn.is_empty() {
+                        channel_display_names
+                            .entry(cid.to_string())
+                            .or_insert_with(|| dn.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let mut programs: Vec<Value> = Vec::new();
     for node in doc.descendants() {
         if !node.is_element() || !node.tag_name().name().eq_ignore_ascii_case("programme") {
@@ -538,7 +604,15 @@ pub fn parse_xmltv_bytes(raw: &[u8]) -> Result<Vec<Value>, String> {
         if programs.len() >= MAX_EPG_PROGRAMS {
             return Err("EPG programme count exceeds safety limit".into());
         }
-        let channel_id = node.attribute("channel").unwrap_or("").trim();
+        let raw_channel_id = node.attribute("channel").unwrap_or("").trim();
+        let channel_id = if raw_channel_id.chars().all(|c| c.is_ascii_digit()) {
+            channel_display_names
+                .get(raw_channel_id)
+                .map(String::as_str)
+                .unwrap_or(raw_channel_id)
+        } else {
+            raw_channel_id
+        };
         let start_raw = node.attribute("start").unwrap_or("").trim();
         let stop_raw = node.attribute("stop").unwrap_or(start_raw).trim();
         let mut title = String::new();
@@ -569,16 +643,29 @@ pub fn parse_xmltv_bytes(raw: &[u8]) -> Result<Vec<Value>, String> {
     programs.sort_by(|a, b| {
         let sa = a.get("start").and_then(Value::as_str).unwrap_or("");
         let sb = b.get("start").and_then(Value::as_str).unwrap_or("");
-        sa.cmp(sb)
+        let ta = chrono::DateTime::parse_from_rfc3339(sa).ok().map(|dt| dt.timestamp_millis());
+        let tb = chrono::DateTime::parse_from_rfc3339(sb).ok().map(|dt| dt.timestamp_millis());
+        match (ta, tb) {
+            (Some(xa), Some(xb)) => xa.cmp(&xb),
+            _ => sa.cmp(sb),
+        }
     });
     Ok(programs)
 }
+
+struct CachedLiveGroups {
+    cached_at: Instant,
+    groups: Vec<Value>,
+}
+
+const LIVE_GROUPS_CACHE_TTL: Duration = Duration::from_secs(600);
+const LIVE_GROUPS_CACHE_CAP: usize = 32;
 
 pub struct NativeLiveEpgService {
     db: Arc<AppDatabase>,
     http: reqwest::Client,
     playlists_dir: PathBuf,
-    groups_cache: Arc<RwLock<HashMap<String, Vec<Value>>>>,
+    groups_cache: Arc<RwLock<HashMap<String, CachedLiveGroups>>>,
 }
 
 impl NativeLiveEpgService {
@@ -596,13 +683,25 @@ impl NativeLiveEpgService {
     }
 
     pub fn managed_playlist_path(&self, source_id: &str) -> PathBuf {
-        self.playlists_dir.join(format!("{source_id}.playlist"))
+        let safe_id = if !source_id.is_empty()
+            && source_id.len() <= 64
+            && source_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            source_id.to_string()
+        } else {
+            sha1_id20(source_id)
+        };
+        self.playlists_dir.join(format!("{safe_id}.playlist"))
     }
 
     pub async fn load_groups(&self, source_id: &str, force: bool) -> Result<Vec<Value>, String> {
         if !force {
-            if let Some(hit) = self.groups_cache.read().await.get(source_id).cloned() {
-                return Ok(hit);
+            if let Some(hit) = self.groups_cache.read().await.get(source_id) {
+                if hit.cached_at.elapsed() < LIVE_GROUPS_CACHE_TTL {
+                    return Ok(hit.groups.clone());
+                }
             }
         }
         let sources = self.db.list_live_sources().map_err(|e| e.to_string())?;
@@ -635,20 +734,32 @@ impl NativeLiveEpgService {
             if !resp.status().is_success() {
                 return Err(format!("直播列表返回 HTTP {}", resp.status().as_u16()));
             }
-            let bytes = resp
-                .bytes()
+            let bytes = ssrf_proxy::read_response_capped(resp, MAX_LIVE_PLAYLIST_BYTES)
                 .await
                 .map_err(|e| format!("读取直播列表响应失败: {e}"))?;
-            if bytes.len() > MAX_LIVE_PLAYLIST_BYTES {
-                return Err("直播列表超过 16 MiB 安全限制".into());
-            }
             String::from_utf8_lossy(&bytes).into_owned()
         };
         let groups = parse_live_playlist(&text);
-        self.groups_cache
-            .write()
-            .await
-            .insert(source_id.to_string(), groups.clone());
+        {
+            let mut cache = self.groups_cache.write().await;
+            cache.retain(|_, v| v.cached_at.elapsed() < LIVE_GROUPS_CACHE_TTL);
+            if cache.len() >= LIVE_GROUPS_CACHE_CAP {
+                if let Some(oldest_k) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_k);
+                }
+            }
+            cache.insert(
+                source_id.to_string(),
+                CachedLiveGroups {
+                    cached_at: Instant::now(),
+                    groups: groups.clone(),
+                },
+            );
+        }
         Ok(groups)
     }
 
@@ -687,8 +798,8 @@ impl NativeLiveEpgService {
             for src in &enabled_live {
                 let sid = src.get("id").and_then(Value::as_str).unwrap_or("");
                 let sname = src.get("name").and_then(Value::as_str).unwrap_or("");
-                if let Some(groups) = cache.get(sid) {
-                    if Self::collect_matches(sid, sname, groups, &term, &mut seen, &mut matches) {
+                if let Some(entry) = cache.get(sid).filter(|e| e.cached_at.elapsed() < LIVE_GROUPS_CACHE_TTL) {
+                    if Self::collect_matches(sid, sname, &entry.groups, &term, &mut seen, &mut matches) {
                         return Ok(matches);
                     }
                 } else if health_ok.get(sid).map(|(ok, _)| *ok).unwrap_or(true) {
@@ -777,29 +888,48 @@ impl NativeLiveEpgService {
             }
         }
         let ch = target.ok_or_else(|| "频道不存在".to_string())?;
-        let mut urls = Vec::new();
+        let ch_headers = ch.get("headers").map(header_map_from_value).unwrap_or_default();
+        let mut routes: Vec<(String, HashMap<String, String>)> = Vec::new();
         let mut seen = HashSet::new();
-        if let Some(u) = ch.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            if seen.insert(u.to_string()) {
-                urls.push(u.to_string());
-            }
-        }
-        if let Some(arr) = ch.get("urls").and_then(Value::as_array) {
-            for u in arr {
-                if let Some(s) = u.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    if seen.insert(s.to_string()) {
-                        urls.push(s.to_string());
+        if let Some(arr) = ch.get("routes").and_then(Value::as_array) {
+            for r in arr {
+                if let Some(u) = r.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    if seen.insert(u.to_string()) {
+                        let rh = r.get("headers").map(header_map_from_value).unwrap_or_else(|| ch_headers.clone());
+                        routes.push((u.to_string(), rh));
                     }
                 }
             }
         }
-        let ch_headers = ch.get("headers").map(header_map_from_value).unwrap_or_default();
+        if routes.is_empty() {
+            if let Some(u) = ch.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if seen.insert(u.to_string()) {
+                    routes.push((u.to_string(), ch_headers.clone()));
+                }
+            }
+            if let Some(arr) = ch.get("urls").and_then(Value::as_array) {
+                for u in arr {
+                    if let Some(s) = u.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if seen.insert(s.to_string()) {
+                            routes.push((s.to_string(), ch_headers.clone()));
+                        }
+                    }
+                }
+            }
+        }
 
+        let sem = Arc::new(tokio::sync::Semaphore::new(6));
         let mut tasks = Vec::new();
-        for (index, url) in urls.into_iter().enumerate() {
+        for (index, (url, hdrs)) in routes.into_iter().take(24).enumerate() {
             let client = self.http.clone();
-            let hdrs = ch_headers.clone();
+            let sem_c = Arc::clone(&sem);
             tasks.push(tokio::spawn(async move {
+                let _permit = match sem_c.acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return json!({ "index": index, "ok": false, "latencyMs": 0, "bytes": 0, "kbps": 0, "message": "测速取消" });
+                    }
+                };
                 let lower = url.to_ascii_lowercase();
                 if !lower.starts_with("http://") && !lower.starts_with("https://") {
                     return json!({
@@ -811,6 +941,16 @@ impl NativeLiveEpgService {
                         "message": "协议不支持预检"
                     });
                 }
+                if ssrf_proxy::validate_outbound_url(&url, false, None).is_err() {
+                    return json!({
+                        "index": index,
+                        "ok": false,
+                        "latencyMs": 0,
+                        "bytes": 0,
+                        "kbps": 0,
+                        "message": "地址已被安全策略拦截"
+                    });
+                }
                 let started = Instant::now();
                 let mut req = client
                     .get(&url)
@@ -819,7 +959,17 @@ impl NativeLiveEpgService {
                 for (k, v) in &hdrs {
                     req = req.header(k.as_str(), v.as_str());
                 }
-                match req.send().await {
+                let mut send_res = req.send().await;
+                if let Ok(ref resp) = send_res {
+                    if resp.status().as_u16() == 416 {
+                        let mut retry = client.get(&url).timeout(Duration::from_secs(6));
+                        for (k, v) in &hdrs {
+                            retry = retry.header(k.as_str(), v.as_str());
+                        }
+                        send_res = retry.send().await;
+                    }
+                }
+                match send_res {
                     Ok(mut resp) => {
                         let status = resp.status();
                         let ok = status.is_success() || status.as_u16() == 206;
@@ -932,14 +1082,19 @@ impl NativeLiveEpgService {
         if !resp.status().is_success() {
             return Err(format!("EPG 返回 HTTP {}", resp.status().as_u16()));
         }
-        let bytes = resp.bytes().await.map_err(|e| format!("读取 EPG 响应失败: {e}"))?;
-        let programs = tokio::task::spawn_blocking(move || parse_xmltv_bytes(&bytes))
+        let bytes = ssrf_proxy::read_response_capped(resp, MAX_EPG_BYTES)
             .await
-            .map_err(|e| format!("EPG 解析任务失败: {e}"))??;
-        let count = programs.len();
-        self.db
-            .replace_epg(source_id, &programs)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("读取 EPG 响应失败: {e}"))?;
+        let db_c = Arc::clone(&self.db);
+        let sid_c = source_id.to_string();
+        let count = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+            let programs = parse_xmltv_bytes(&bytes)?;
+            let cnt = programs.len();
+            db_c.replace_epg(&sid_c, &programs).map_err(|e| e.to_string())?;
+            Ok(cnt)
+        })
+        .await
+        .map_err(|e| format!("EPG 解析写入任务失败: {e}"))??;
         let _ = self
             .db
             .set_setting(&format!("epg.lastRefresh.{source_id}"), &now_iso(), &now_iso());

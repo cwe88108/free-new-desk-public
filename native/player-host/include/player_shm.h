@@ -62,10 +62,18 @@ class PlayerSharedMemory {
     name_ = L"Local\\fnd-player-shm-" + safeLeaf;
 
     PSECURITY_DESCRIPTOR descriptor = currentUserSecurity();
+    if (!descriptor) return false;
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-    mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, descriptor ? &sa : nullptr, PAGE_READWRITE, 0, 4096, name_.c_str());
-    if (descriptor) LocalFree(descriptor);
+    SetLastError(ERROR_SUCCESS);
+    mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, name_.c_str());
+    const DWORD createErr = GetLastError();
+    LocalFree(descriptor);
     if (!mapping_) return false;
+    if (createErr == ERROR_ALREADY_EXISTS) {
+      CloseHandle(mapping_);
+      mapping_ = nullptr;
+      return false;
+    }
 
     view_ = static_cast<PlayerSharedState*>(MapViewOfFile(mapping_, FILE_MAP_ALL_ACCESS, 0, 0, 4096));
     if (!view_) {
@@ -103,7 +111,8 @@ class PlayerSharedMemory {
       const std::string& audioFormat) {
     if (!view_) return;
     const std::uint64_t current = view_->seq.load(std::memory_order_relaxed);
-    view_->seq.store(current + 1, std::memory_order_release);
+    view_->seq.store(current + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     view_->flags = flags;
     view_->sampleSeq = sampleSeq;
     view_->updatedTickMs = GetTickCount64();
@@ -157,7 +166,7 @@ class PlayerSharedMemory {
     if (!found) return nullptr;
     LPWSTR sid = nullptr;
     if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &sid)) return nullptr;
-    const std::wstring dacl = L"D:P(A;;GA;;;" + std::wstring(sid) + L")";
+    const std::wstring dacl = L"D:P(A;;GA;;;" + std::wstring(sid) + L")S:(ML;;NW;;;ME)";
     LocalFree(sid);
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) return nullptr;

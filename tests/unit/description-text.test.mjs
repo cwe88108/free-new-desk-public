@@ -17,8 +17,8 @@ for (const view of ['VodView', 'SearchView', 'FavoritesView']) {
   test(`${view} renders normalized descriptions only as escaped text and preserves line breaks`, async () => {
     const source = await readFile(new URL(`../../apps/desktop/src/renderer/views/${view}.vue`, import.meta.url), 'utf8');
     assert.match(source, /computed\(\(\) => descriptionToText\(detail\.value\?\.description\)\)/);
-    assert.match(source, /<p class="description-text">\{\{descriptionText\|\|'该来源未提供简介。'\}\}<\/p>/);
-    assert.match(source, /\.description-text\{white-space:pre-line;/);
+    assert.match(source, /<p class="description-text">\{\{\s*descriptionText\s*\|\|\s*'该来源未提供简介。'\s*\}\}<\/p>/);
+    assert.match(source, /\.description-text\s*\{[\s\S]*?white-space:\s*pre-line;/);
     assert.doesNotMatch(source, /v-html="[^"\n]*(?:description|descriptionText)/);
   });
 }

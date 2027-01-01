@@ -87,13 +87,43 @@ export type MusicPlayRequest=z.infer<typeof MusicPlayRequestSchema>;
 export const MusicNetworkSourceRequestSchema=z.object({kind:z.enum(['webdav','smb']),name:z.string().min(1).max(120),root:z.string().min(1).max(4096),username:z.string().max(512).optional(),password:z.string().max(2048).optional(),rememberCredential:z.boolean().optional(),disconnectConflicts:z.boolean().optional()});
 export type MusicNetworkSourceRequest=z.infer<typeof MusicNetworkSourceRequestSchema>;
 
-export interface PlayerTrack{id:string;type:string;title?:string;language?:string;selected:boolean;}
+export interface PlayerTrack{id:string;type:string;title?:string;language?:string;selected:boolean;codec?:string;channels?:number;sampleRate?:number;external?:boolean;default?:boolean;danmaku?:boolean;}
 export interface PlayerObservation{sampleFresh?:boolean;sampleAgeMs?:number;sampleState?:'fresh'|'stale'|'pending'|'degraded';samplePositionStable?:boolean;hostEpoch?:string;loadId?:string;sampleSeq?:number;sampleValid?:boolean;seekRevision?:number;domain?:PlaybackDomain|null;requestId?:string;sessionGeneration?:number;sessionStatus?:PlaybackSessionStatus;sessionLoadId?:string;}
 export interface NativeVideoSurfaceSnapshot{mode:'embedded'|'fullscreen'|'pip';requestedVisible:boolean;windowExists:boolean;windowVisible:boolean;parentExists:boolean;parentMatches:boolean;parentVisible:boolean;width:number;height:number;parentWidth:number;parentHeight:number;withinParent:boolean;}
-export interface PlayerStats extends PlayerObservation{videoSurface?:NativeVideoSurfaceSnapshot;position:number;duration:number;paused:boolean;muted:boolean;volume:number;speed:number;cacheDuration:number;pausedForCache?:boolean;cacheBytes?:number;cacheMaxBytes?:number;hwdec?:string;videoFormat?:string;audioFormat?:string;containerFormat?:string;width?:number;height?:number;fps?:number;videoBitrate?:number;audioBitrate?:number;sampleRate?:number;audioChannels?:number;path?:string;fileSize?:number;fullscreen?:boolean;pip?:boolean;inputKey?:string;inputSequence?:number;}
+export interface PlayerStats extends PlayerObservation{videoSurface?:NativeVideoSurfaceSnapshot;position:number;duration:number;paused:boolean;muted:boolean;volume:number;speed:number;cacheDuration:number;pausedForCache?:boolean;cacheBytes?:number;cacheMaxBytes?:number;cacheSpeed?:number;hwdec?:string;videoFormat?:string;audioFormat?:string;containerFormat?:string;width?:number;height?:number;fps?:number;videoBitrate?:number;audioBitrate?:number;sampleRate?:number;audioChannels?:number;path?:string;fileSize?:number;fullscreen?:boolean;pip?:boolean;inputKey?:string;inputSequence?:number;aspectMode?:string;nightAudio?:boolean;secondarySid?:string;danmakuTrackId?:string;}
 export interface PlayerLoadStatus extends PlayerObservation{loadId:string;status:'idle'|'loading'|'loaded'|'failed'|'ended';error?:string;}
+export type PlayerAspectMode='fit'|'fill'|'16:9'|'4:3'|'stretch'|'original';
+export type PlayerToneMapping='auto'|'bt.2446a'|'hable'|'reinhard'|'clip';
 const PlayerCommandBaseSchema=z.discriminatedUnion('command',[
-  z.object({command:z.literal('pause'),value:z.boolean()}),z.object({command:z.literal('seek'),value:z.number(),absolute:z.boolean().optional(),loadId:z.string().optional(),requestId:z.string().optional()}),z.object({command:z.literal('volume'),value:z.number().min(0).max(100)}),z.object({command:z.literal('mute'),value:z.boolean()}),z.object({command:z.literal('speed'),value:z.number().min(0.25).max(4)}),z.object({command:z.literal('stop')}),z.object({command:z.literal('subtitle-add'),value:z.string().min(1)}),z.object({command:z.literal('audio-track'),value:z.string()}),z.object({command:z.literal('subtitle-track'),value:z.string()}),z.object({command:z.literal('subtitle-delay'),value:z.number()}),z.object({command:z.literal('audio-delay'),value:z.number()}),z.object({command:z.literal('aspect-ratio'),value:z.string().min(1).max(32)}),z.object({command:z.literal('hwdec'),value:z.enum(['auto-safe','no'])}),z.object({command:z.literal('pip'),value:z.boolean()}),z.object({command:z.literal('fullscreen'),value:z.boolean()}),z.object({command:z.literal('screenshot'),value:z.string().min(1)}),z.object({command:z.literal('osd-text'),value:z.string().min(1).max(2000),durationMs:z.number().int().min(250).max(10000).optional()}),z.object({command:z.literal('window-sync'),x:z.number(),y:z.number(),width:z.number().int().min(1),height:z.number().int().min(1),scale:z.number().positive().max(8).optional(),visible:z.boolean()})
+  z.object({command:z.literal('pause'),value:z.boolean()}),
+  z.object({command:z.literal('seek'),value:z.number(),absolute:z.boolean().optional(),loadId:z.string().optional(),requestId:z.string().optional()}),
+  z.object({command:z.literal('volume'),value:z.number().min(0).max(150)}),
+  z.object({command:z.literal('mute'),value:z.boolean()}),
+  z.object({command:z.literal('speed'),value:z.number().min(0.25).max(4)}),
+  z.object({command:z.literal('stop')}),
+  z.object({command:z.literal('subtitle-add'),value:z.string().min(1)}),
+  z.object({command:z.literal('subtitle-remove'),value:z.string().min(1)}),
+  z.object({command:z.literal('audio-track'),value:z.string()}),
+  z.object({command:z.literal('audio-lang'),value:z.string().max(64)}),
+  z.object({command:z.literal('audio-filter'),nightMode:z.boolean()}),
+  z.object({command:z.literal('subtitle-track'),value:z.string()}),
+  z.object({command:z.literal('secondary-subtitle-track'),value:z.string()}),
+  z.object({command:z.literal('subtitle-style'),scale:z.number().min(0.5).max(2.0).optional(),pos:z.number().min(50).max(100).optional(),color:z.string().max(16).optional(),backColor:z.string().max(16).optional(),borderSize:z.number().min(0).max(8).optional(),overrideAss:z.boolean().optional()}),
+  z.object({command:z.literal('danmaku-overlay'),path:z.string().max(1024).nullable()}),
+  z.object({command:z.literal('subtitle-delay'),value:z.number()}),
+  z.object({command:z.literal('audio-delay'),value:z.number()}),
+  z.object({command:z.literal('aspect-ratio'),value:z.string().min(1).max(32)}),
+  z.object({command:z.literal('aspect-mode'),value:z.enum(['fit','fill','16:9','4:3','stretch','original'])}),
+  z.object({command:z.literal('video-transform'),rotate:z.union([z.literal(0),z.literal(90),z.literal(180),z.literal(270)]).optional(),mirror:z.boolean().optional(),brightness:z.number().min(-50).max(50).optional(),contrast:z.number().min(-50).max(50).optional(),saturation:z.number().min(-50).max(50).optional()}),
+  z.object({command:z.literal('tone-mapping'),value:z.enum(['auto','bt.2446a','hable','reinhard','clip'])}),
+  z.object({command:z.literal('cache-preset'),value:z.enum(['fast','balanced','large'])}),
+  z.object({command:z.literal('ab-loop'),action:z.enum(['setA','setB','clear']),value:z.number().min(0).optional()}),
+  z.object({command:z.literal('hwdec'),value:z.enum(['auto-safe','no'])}),
+  z.object({command:z.literal('pip'),value:z.boolean()}),
+  z.object({command:z.literal('fullscreen'),value:z.boolean()}),
+  z.object({command:z.literal('screenshot'),value:z.string().min(1)}),
+  z.object({command:z.literal('osd-text'),value:z.string().min(1).max(2000),durationMs:z.number().int().min(250).max(10000).optional()}),
+  z.object({command:z.literal('window-sync'),x:z.number(),y:z.number(),width:z.number().int().min(1),height:z.number().int().min(1),scale:z.number().positive().max(8).optional(),visible:z.boolean()})
 ]);
 export const PlayerCommandSchema=PlayerCommandBaseSchema.and(z.object({requestId:z.string().optional(),loadId:z.string().optional()}));
 export type PlayerCommand=z.infer<typeof PlayerCommandSchema>;

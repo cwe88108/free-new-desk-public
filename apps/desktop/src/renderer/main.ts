@@ -1,3 +1,7 @@
+if (typeof window !== 'undefined' && window.location.hash.startsWith('#/fullscreen-overlay')) {
+  document.documentElement.classList.add('fs-overlay-mode');
+  document.body?.classList.add('fs-overlay-mode');
+}
 import './desktop-bridge';
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
@@ -69,7 +73,18 @@ function renderFatal(reason:unknown):void{
   const smokeDetail=message.replace(/[\r\n:]+/g,' ').slice(0,120);
   document.title=window.desktop?.app?.isUiSmoke?.()?`Free New Desk - Renderer Error ${smokeDetail}`:'Free New Desk - Renderer Error';
   const root=document.getElementById('app');
-  if(root)root.innerHTML=`<main class="renderer-fatal"><strong>界面加载失败</strong><p>${message.replace(/[<>&]/g,value=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[value]??value))}</p><small>请在“设置 → 导出诊断包”或日志目录中查看详细信息。</small></main>`;
+  if(root){
+    const main=document.createElement('main');
+    main.className='renderer-fatal';
+    const strong=document.createElement('strong');
+    strong.textContent='界面加载失败';
+    const p=document.createElement('p');
+    p.textContent=message;
+    const small=document.createElement('small');
+    small.textContent='请在“设置 → 导出诊断包”或日志目录中查看详细信息。';
+    main.append(strong,p,small);
+    root.replaceChildren(main);
+  }
 }
 
 const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));

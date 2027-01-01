@@ -160,24 +160,50 @@ async function loadDashboard() {
     },
     () => {},
   );
-  void window.desktop.update
-    .check()
-    .then(
-      (value) => {
-        if (current() && updateId === updateRequest) {
-          update.value = value;
-          updateError.value = '';
+  void window.desktop.settings
+    .list()
+    .catch(() => ({}) as Record<string, string>)
+    .then((settingValues) => {
+      if (!current() || updateId !== updateRequest) return;
+      const autoEnabled = settingValues['update.autoCheck'] !== 'false' && settingValues['update.schedule'] !== 'off';
+      const channel = settingValues['update.channel'] === 'daily' ? 'daily' : 'stable';
+      const scheduleMs = settingValues['update.schedule'] === 'weekly' ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+      const lastCheckMs = Date.parse(settingValues['update.lastCheck'] ?? '');
+      const cachedRaw = settingValues['update.lastResult'];
+      if (cachedRaw && !settingValues['update.lastError']) {
+        try {
+          const parsed = JSON.parse(cachedRaw) as typeof update.value;
+          if (parsed && typeof parsed.current === 'string' && typeof parsed.latest === 'string') {
+            update.value = parsed;
+            updateError.value = '';
+          }
+        } catch {
+          /* ignore invalid cached update json */
         }
-      },
-      (error) => {
-        if (current() && updateId === updateRequest) {
-          update.value = null;
-          updateError.value = String(error?.message ?? '更新检查失败');
-        }
-      },
-    )
-    .finally(() => {
-      if (current() && updateId === updateRequest) checkingUpdate.value = false;
+      }
+      if (!autoEnabled || (Number.isFinite(lastCheckMs) && Date.now() - lastCheckMs < scheduleMs && update.value)) {
+        checkingUpdate.value = false;
+        return;
+      }
+      void window.desktop.update
+        .check(channel)
+        .then(
+          (value) => {
+            if (current() && updateId === updateRequest) {
+              update.value = value;
+              updateError.value = '';
+            }
+          },
+          (error) => {
+            if (current() && updateId === updateRequest) {
+              update.value = null;
+              updateError.value = String(error?.message ?? '更新检查失败');
+            }
+          },
+        )
+        .finally(() => {
+          if (current() && updateId === updateRequest) checkingUpdate.value = false;
+        });
     });
   const summary = refreshSourceSummary();
   const results = await Promise.allSettled([

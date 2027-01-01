@@ -5,6 +5,7 @@ mod cred_migration;
 mod db;
 mod native_companion;
 mod native_config;
+mod native_danmaku;
 mod native_diagnostics;
 mod native_dispatch;
 mod native_live_epg;
@@ -13,6 +14,7 @@ mod native_local_android_installer;
 mod native_music;
 mod native_proxy;
 mod native_quickjs;
+mod native_subtitle;
 mod native_vod;
 mod player_pipe;
 mod player_shm;
@@ -28,24 +30,43 @@ use player_shm::PlayerShmSnapshot;
 use runtime_router::{RuntimeBackendStatus, SourceRuntimeRouter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State, WebviewUrl, WebviewWindowBuilder};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Semaphore};
+
+const MAX_HOST_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_CONCURRENT_SNIFFERS: usize = 2;
+
+fn require_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if !matches!(window.label(), "main" | "fullscreen-overlay") {
+        return Err("Forbidden: command restricted to authorized application window".into());
+    }
+    Ok(())
+}
 
 struct HostState {
     user_data_dir: PathBuf,
     db: Arc<AppDatabase>,
     images: Arc<ImageCacheProtocol>,
-    http_client: reqwest::Client,
+    public_http_client: reqwest::Client,
+    companion_image_client: reqwest::Client,
     router: Arc<SourceRuntimeRouter>,
     dispatcher: Arc<NativeDispatcher>,
     player: Arc<PlayerHostBridge>,
     sniff_waiters: Arc<AsyncMutex<HashMap<String, oneshot::Sender<String>>>>,
+    sniff_semaphore: Arc<Semaphore>,
+    authorized_save_paths: Arc<AsyncMutex<HashSet<String>>>,
+    authorized_read_paths: Arc<AsyncMutex<HashSet<String>>>,
     migrated_credentials: usize,
+    fs_overlay_active: Arc<AtomicBool>,
+    fs_overlay_shown: Arc<AtomicBool>,
+    fs_overlay_watcher_lock: Arc<StdMutex<bool>>,
+    fs_overlay_state_json: Arc<StdMutex<String>>,
 }
 
 fn extract_media_url_from_html(html: &str, base_url: &str) -> Option<String> {
@@ -60,27 +81,29 @@ fn extract_media_url_from_html(html: &str, base_url: &str) -> Option<String> {
             while end < bytes.len() && bytes[end] != quote && end - start < 2048 {
                 end += 1;
             }
-            if end < bytes.len() && end > start {
-                let raw = html[start..end].replace("\\/", "/").replace("&amp;", "&");
-                let trimmed = raw.trim();
-                let lower = trimmed.to_ascii_lowercase();
-                let looks_media = lower.contains(".m3u8")
-                    || lower.contains(".mp4")
-                    || lower.contains(".mpd")
-                    || lower.contains(".flv");
-                if looks_media && !lower.starts_with("data:") && !lower.contains(' ') {
-                    let resolved = if lower.starts_with("http://") || lower.starts_with("https://") {
-                        Some(trimmed.to_string())
-                    } else if lower.starts_with("//") {
-                        Some(format!("https:{trimmed}"))
-                    } else if let Some(ref b) = base {
-                        b.join(trimmed).ok().map(|u| u.to_string())
-                    } else {
-                        None
-                    };
-                    if let Some(candidate) = resolved {
-                        if ssrf_proxy::validate_outbound_url(&candidate, true, None).is_ok() {
-                            return Some(candidate);
+            if end < bytes.len() && bytes[end] == quote && end > start {
+                if let Some(slice) = html.get(start..end) {
+                    let raw = slice.replace("\\/", "/").replace("&amp;", "&");
+                    let trimmed = raw.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    let looks_media = lower.contains(".m3u8")
+                        || lower.contains(".mp4")
+                        || lower.contains(".mpd")
+                        || lower.contains(".flv");
+                    if looks_media && !lower.starts_with("data:") && !lower.contains(' ') {
+                        let resolved = if lower.starts_with("http://") || lower.starts_with("https://") {
+                            Some(trimmed.to_string())
+                        } else if lower.starts_with("//") {
+                            Some(format!("https:{trimmed}"))
+                        } else if let Some(ref b) = base {
+                            b.join(trimmed).ok().map(|u| u.to_string())
+                        } else {
+                            None
+                        };
+                        if let Some(candidate) = resolved {
+                            if ssrf_proxy::validate_outbound_url(&candidate, true, None).is_ok() {
+                                return Some(candidate);
+                            }
                         }
                     }
                 }
@@ -224,13 +247,43 @@ fn extract_nested_image_url(url_str: &str) -> Option<String> {
     None
 }
 
+fn is_configured_companion_image_url(db: &AppDatabase, target_url: &str) -> bool {
+    let Ok(Some(endpoint_raw)) = db.get_setting("androidCompanion.endpoint") else {
+        return false;
+    };
+    let endpoint_raw = endpoint_raw.trim();
+    if endpoint_raw.is_empty() {
+        return false;
+    }
+    let Ok(ep_norm) = native_companion::normalize_endpoint(endpoint_raw) else {
+        return false;
+    };
+    let (Ok(ep_url), Ok(tgt_url)) = (url::Url::parse(&ep_norm), url::Url::parse(target_url)) else {
+        return false;
+    };
+    if ep_url.scheme() != tgt_url.scheme()
+        || ep_url.host_str() != tgt_url.host_str()
+        || ep_url.port_or_known_default() != tgt_url.port_or_known_default()
+        || !tgt_url.username().is_empty()
+        || tgt_url.password().is_some()
+    {
+        return false;
+    }
+    let path = tgt_url.path();
+    path == "/proxy"
+        || path.starts_with("/proxy/")
+        || path == "/local-forward"
+        || path.starts_with("/local-forward/")
+}
+
 async fn fetch_validated_raster(
     client: &reqwest::Client,
     target_url: &str,
     custom_headers: &HashMap<String, String>,
     referer_override: Option<Option<&str>>,
+    allow_companion_origin: bool,
 ) -> Result<(Vec<u8>, String), u16> {
-    if ssrf_proxy::validate_outbound_url(target_url, true, None).is_err() {
+    if !allow_companion_origin && ssrf_proxy::validate_outbound_url(target_url, true, None).is_err() {
         return Err(403);
     }
     let mut req_builder = client
@@ -285,14 +338,13 @@ async fn fetch_validated_raster(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let bytes = resp.bytes().await.map_err(|_| 502u16)?;
-    if bytes.len() > 10 * 1024 * 1024 {
-        return Err(413);
-    }
+    let bytes = ssrf_proxy::read_response_capped(resp, 10 * 1024 * 1024)
+        .await
+        .map_err(|_| 413u16)?;
     let Some(safe_mime) = sniff_raster_mime(&bytes, &header_ct) else {
         return Err(415);
     };
-    Ok((bytes.to_vec(), safe_mime))
+    Ok((bytes, safe_mime))
 }
 
 #[cfg(windows)]
@@ -379,10 +431,14 @@ struct DialogFilter {
 #[tauri::command]
 async fn dialog_open_file(
     window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
     title: String,
     filters: Option<Vec<DialogFilter>>,
-) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || {
+) -> Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Ok(None);
+    }
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
         let mut dialog = rfd::FileDialog::new().set_title(&title).set_parent(&window);
         if let Some(list) = filters {
             for item in list {
@@ -394,17 +450,29 @@ async fn dialog_open_file(
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+    if let Some(ref p) = chosen {
+        let mut set = state.authorized_read_paths.lock().await;
+        if set.len() >= 64 {
+            set.clear();
+        }
+        set.insert(p.clone());
+    }
+    Ok(chosen)
 }
 
 #[tauri::command]
 async fn dialog_save_file(
     window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
     title: String,
     default_name: Option<String>,
     filters: Option<Vec<DialogFilter>>,
-) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || {
+) -> Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Ok(None);
+    }
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
         let mut dialog = rfd::FileDialog::new().set_title(&title).set_parent(&window);
         if let Some(name) = default_name {
             dialog = dialog.set_file_name(&name);
@@ -419,12 +487,27 @@ async fn dialog_save_file(
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+    if let Some(ref p) = chosen {
+        let mut set = state.authorized_save_paths.lock().await;
+        if set.len() >= 64 {
+            set.clear();
+        }
+        set.insert(p.clone());
+    }
+    Ok(chosen)
 }
 
 #[tauri::command]
-async fn dialog_pick_folder(window: tauri::WebviewWindow, title: String) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn dialog_pick_folder(
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+    title: String,
+) -> Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Ok(None);
+    }
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_title(&title)
             .set_parent(&window)
@@ -433,7 +516,15 @@ async fn dialog_pick_folder(window: tauri::WebviewWindow, title: String) -> Opti
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+    if let Some(ref p) = chosen {
+        let mut set = state.authorized_read_paths.lock().await;
+        if set.len() >= 64 {
+            set.clear();
+        }
+        set.insert(p.clone());
+    }
+    Ok(chosen)
 }
 
 #[tauri::command]
@@ -459,7 +550,13 @@ async fn dialog_confirm(
 }
 
 #[tauri::command]
-fn shell_open_path(app: tauri::AppHandle, state: State<'_, HostState>, kind: String) -> Result<Value, String> {
+fn shell_open_path(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: State<'_, HostState>,
+    kind: String,
+) -> Result<Value, String> {
+    require_main_window(&window)?;
     let target = if kind == "logs" {
         state.user_data_dir.join("logs")
     } else if kind == "temp" {
@@ -506,17 +603,41 @@ fn shell_open_path(app: tauri::AppHandle, state: State<'_, HostState>, kind: Str
 }
 
 #[tauri::command]
-fn shell_open_external(url: String) -> Result<bool, String> {
+fn shell_open_external(window: tauri::WebviewWindow, url: String) -> Result<bool, String> {
+    require_main_window(&window)?;
     let parsed = url::Url::parse(&url).map_err(|_| "Invalid URL".to_string())?;
     if parsed.scheme() != "https" {
         return Err("Only HTTPS external links are allowed".into());
     }
+    if parsed.as_str().chars().any(|c| c.is_control()) {
+        return Err("Invalid control characters in URL".into());
+    }
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", parsed.as_str()])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+        let target: Vec<u16> = OsStr::new(parsed.as_str())
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!("ShellExecuteW failed with code {}", rc as isize));
+        }
     }
     Ok(true)
 }
@@ -533,12 +654,18 @@ fn validate_local_config_url(raw: &str) -> Result<url::Url, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("配置中心地址不允许内嵌凭证".into());
     }
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| "配置中心地址缺少主机名".to_string())?;
+    if ssrf_proxy::is_metadata_host(host_str) {
+        return Err("配置中心禁止访问云元数据地址".into());
+    }
     let host = parsed
         .host()
         .ok_or_else(|| "配置中心地址缺少主机名".to_string())?;
     let is_local_or_lan = match host {
         url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
-        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_private(),
         url::Host::Ipv6(ip) => ip.is_loopback(),
     };
     if !is_local_or_lan {
@@ -551,11 +678,13 @@ fn validate_local_config_url(raw: &str) -> Result<url::Url, String> {
 // so they run off the main UI thread; synchronous commands deadlock WebView2 creation and freeze close events.
 #[tauri::command]
 async fn app_open_config_web_dialog(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, HostState>,
     url: String,
     title: Option<String>,
 ) -> Result<bool, String> {
+    require_main_window(&window)?;
     let parsed = validate_local_config_url(&url)?;
     let parsed = state
         .dispatcher
@@ -606,7 +735,7 @@ async fn app_open_config_web_dialog(
                 });
                 return false;
             }
-            true
+            validate_local_config_url(next_url.as_str()).is_ok()
         })
         .build()
         .map_err(|e| format!("打开配置中心弹窗失败：{e}"))?;
@@ -615,7 +744,15 @@ async fn app_open_config_web_dialog(
 }
 
 #[tauri::command]
-async fn app_new_window(app: tauri::AppHandle, route: String) -> Result<bool, String> {
+async fn app_new_window(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    route: String,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    if app.webview_windows().len() >= 8 {
+        return Err("最多同时打开 8 个窗口".into());
+    }
     if !route.starts_with('/') || route.len() > 1024 {
         return Err("Invalid app route".into());
     }
@@ -633,9 +770,11 @@ async fn app_new_window(app: tauri::AppHandle, route: String) -> Result<bool, St
 
 #[tauri::command]
 async fn playback_screenshot(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, HostState>,
 ) -> Result<Value, String> {
+    require_main_window(&window)?;
     let pic_dir = app
         .path()
         .picture_dir()
@@ -662,30 +801,50 @@ async fn playback_screenshot(
 }
 
 #[tauri::command]
-fn host_log(state: State<'_, HostState>, message: String) {
+fn host_log(window: tauri::WebviewWindow, state: State<'_, HostState>, message: String) {
+    if window.label() != "main" {
+        return;
+    }
     let log_path = state.user_data_dir.join("logs").join("tauri-host.log");
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() >= MAX_HOST_LOG_BYTES {
+            let rotated = state.user_data_dir.join("logs").join("tauri-host.log.1");
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&log_path, &rotated);
+        }
+    }
+    let safe_msg: String = message.replace(['\r', '\n'], " ").chars().take(1024).collect();
+    let redacted = native_diagnostics::sanitize_diagnostic_text(&safe_msg);
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
         use std::io::Write;
-        let _ = writeln!(file, "[renderer] {message}");
+        let _ = writeln!(file, "[renderer] {redacted}");
     }
 }
 
 #[tauri::command]
 fn app_get_info(state: State<'_, HostState>) -> AppInfoPayload {
+    let theme = state
+        .db
+        .get_setting("ui.season")
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "spring".to_string());
     AppInfoPayload {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        theme: "light".to_string(),
+        theme,
         packaged: !cfg!(debug_assertions),
-        host_runtime: "tauri2-rust-webview2-route-a".to_string(),
+        host_runtime: "tauri2-rust-webview2-pure-rust".to_string(),
         db_schema_version: state.db.schema_version().unwrap_or(0),
         migrated_credentials: state.migrated_credentials,
     }
 }
 
 #[tauri::command]
-fn app_action(app: tauri::AppHandle, action: Value) -> Result<bool, String> {
+fn app_action(window: tauri::WebviewWindow, app: tauri::AppHandle, action: Value) -> Result<bool, String> {
+    require_main_window(&window)?;
     if let Some(text) = action.as_str() {
         match text {
             "quit" => {
@@ -719,21 +878,21 @@ fn app_action(app: tauri::AppHandle, action: Value) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn cred_protect(plain: String) -> Result<String, String> {
+fn cred_protect(window: tauri::WebviewWindow, plain: String) -> Result<String, String> {
+    require_main_window(&window)?;
     cred_migration::encrypt_secret(&plain).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn cred_unprotect(cipher: String) -> Result<String, String> {
-    cred_migration::decrypt_secret(&cipher).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn sniff_report(
+    window: tauri::WebviewWindow,
     state: State<'_, HostState>,
     token: String,
     url: String,
 ) -> Result<bool, String> {
+    if !window.label().starts_with("sniff-") {
+        return Ok(false);
+    }
     if ssrf_proxy::validate_outbound_url(&url, true, None).is_err() {
         return Ok(false);
     }
@@ -748,19 +907,41 @@ async fn sniff_report(
     Ok(false)
 }
 
+struct SniffWindowGuard {
+    app: tauri::AppHandle,
+    label: String,
+    token: String,
+    waiters: Arc<AsyncMutex<HashMap<String, oneshot::Sender<String>>>>,
+}
+
+impl Drop for SniffWindowGuard {
+    fn drop(&mut self) {
+        if let Some(w) = self.app.get_webview_window(&self.label) {
+            let _ = w.destroy();
+        }
+        let waiters = Arc::clone(&self.waiters);
+        let tok = self.token.clone();
+        tauri::async_runtime::spawn(async move {
+            waiters.lock().await.remove(&tok);
+        });
+    }
+}
+
 #[tauri::command]
 async fn playback_sniff_url(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     state: State<'_, HostState>,
     url: String,
     headers: Option<HashMap<String, String>>,
     timeout_ms: Option<u64>,
 ) -> Result<Value, String> {
+    require_main_window(&window)?;
     ssrf_proxy::validate_outbound_url(&url, true, None)?;
     let budget_ms = timeout_ms.unwrap_or(10_000).clamp(2_000, 18_000);
 
-    // Stage 1: Fast static HTML/JSON sniff (< 1s) before spinning up a hidden WebView2.
-    let mut req = state.http_client.get(&url);
+    // Stage 1: Fast static HTML/JSON sniff (< 1s) using public-only SSRF client + capped read.
+    let mut req = state.public_http_client.get(&url);
     if let Some(ref map) = headers {
         for (k, v) in map {
             let lower = k.to_ascii_lowercase();
@@ -784,20 +965,23 @@ async fn playback_sniff_url(
         {
             return Ok(json!({ "url": final_url, "headers": headers.unwrap_or_default(), "mode": "direct" }));
         }
-        if resp.content_length().unwrap_or(0) <= 1024 * 1024 {
-            if let Ok(text) = resp.text().await {
-                if text.len() <= 1024 * 1024 {
-                    if let Some(found) = extract_media_url_from_html(&text, &final_url) {
-                        let mut out_headers = headers.unwrap_or_default();
-                        out_headers.entry("Referer".to_string()).or_insert(final_url);
-                        return Ok(json!({ "url": found, "headers": out_headers, "mode": "static-sniff" }));
-                    }
-                }
+        if let Ok(bytes) = ssrf_proxy::read_response_capped(resp, 1024 * 1024).await {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(found) = extract_media_url_from_html(&text, &final_url) {
+                let mut out_headers = headers.unwrap_or_default();
+                out_headers.entry("Referer".to_string()).or_insert(final_url);
+                return Ok(json!({ "url": found, "headers": out_headers, "mode": "static-sniff" }));
             }
         }
     }
 
-    // Stage 2: Controlled hidden WebView2 sniff window with automatic teardown.
+    // Stage 2: Controlled hidden WebView2 sniff window with concurrency limit and RAII Drop teardown.
+    let _permit = state
+        .sniff_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| "Sniffer concurrency limit unavailable".to_string())?;
     let parsed = url::Url::parse(&url).map_err(|_| "Invalid sniff target URL".to_string())?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let label = format!("sniff-{token}");
@@ -806,6 +990,12 @@ async fn playback_sniff_url(
         let mut map = state.sniff_waiters.lock().await;
         map.insert(token.clone(), tx);
     }
+    let _guard = SniffWindowGuard {
+        app: app.clone(),
+        label: label.clone(),
+        token: token.clone(),
+        waiters: Arc::clone(&state.sniff_waiters),
+    };
 
     let token_json = serde_json::to_string(&token).map_err(|e| e.to_string())?;
     let init_script = format!(
@@ -847,21 +1037,17 @@ async fn playback_sniff_url(
 }})();"#
     );
 
-    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed))
+    let _win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(parsed))
         .title("Free New Desk Sniffer")
         .visible(false)
         .skip_taskbar(true)
         .inner_size(960.0, 540.0)
         .initialization_script(&init_script)
+        .on_navigation(|next_url| ssrf_proxy::validate_outbound_url(next_url.as_str(), true, None).is_ok())
         .build()
         .map_err(|e| format!("Failed to launch hidden sniffer: {e}"))?;
 
     let found = tokio::time::timeout(std::time::Duration::from_millis(budget_ms), rx).await;
-    {
-        let mut map = state.sniff_waiters.lock().await;
-        map.remove(&token);
-    }
-    let _ = win.destroy();
 
     match found {
         Ok(Ok(media_url)) => {
@@ -874,20 +1060,72 @@ async fn playback_sniff_url(
 }
 
 #[tauri::command]
-fn settings_list(state: State<'_, HostState>) -> Result<HashMap<String, String>, String> {
+fn settings_list(window: tauri::WebviewWindow, state: State<'_, HostState>) -> Result<HashMap<String, String>, String> {
+    require_main_window(&window)?;
     state.db.list_public_settings().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn settings_set(state: State<'_, HostState>, key: String, value: String) -> Result<bool, String> {
+fn settings_set(
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+    key: String,
+    value: String,
+) -> Result<bool, String> {
+    require_main_window(&window)?;
+    if key.is_empty() || key.len() > 128 || value.len() > 65_536 {
+        return Err("Setting key or value exceeds safety limit".into());
+    }
+    const ALLOWED_EXACT: &[&str] = &[
+        "ui.theme",
+        "ui.season",
+        "ui.fontScale",
+        "ui.compact",
+        "ui.sidebarCollapsed",
+        "player.autoNext",
+        "player.hardwareDecode",
+        "player.volume",
+        "player.speed",
+        "player.aspect",
+        "player.rememberPosition",
+        "live.autoFallback",
+        "live.defaultGroup",
+        "live.epgAutoRefresh",
+        "update.autoCheck",
+        "update.channel",
+        "update.schedule",
+        "proxy.mode",
+        "proxy.url",
+        "cache.maxBytes",
+        "vod.visibleCategories",
+        "vod.filterMode",
+        "vod.pageSize",
+        "music.onlineMetadata",
+        "music.lyricAutoFetch",
+        "music.playMode",
+        "music.volume",
+    ];
+    let allowed = ALLOWED_EXACT.contains(&key.as_str())
+        || key.starts_with("ui.")
+        || key.starts_with("player.")
+        || key.starts_with("music.artwork.custom.");
     const BLOCKED: &[&str] = &[
         "update.credential.github",
+        "vod.favorites",
+        "vod.favorites.recovery",
         "favorites.vod",
         "favorites.vod.recovery",
         "live.playlistCleanupQueue",
         "security.allowedConfigHosts",
+        "imports.recent",
     ];
-    if BLOCKED.contains(&key.as_str()) || key.starts_with("music.credential.") {
+    if !allowed
+        || BLOCKED.contains(&key.as_str())
+        || key.starts_with("music.credential.")
+        || key.starts_with("androidCompanion.")
+        || key.starts_with("localAndroid.")
+        || key.starts_with("security.")
+    {
         return Err("Protected settings must use dedicated verified endpoints".into());
     }
     let now = db::now_iso();
@@ -899,7 +1137,12 @@ fn settings_set(state: State<'_, HostState>, key: String, value: String) -> Resu
 }
 
 #[tauri::command]
-fn history_list(state: State<'_, HostState>, limit: Option<i64>) -> Result<Vec<HistoryRow>, String> {
+fn history_list(
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+    limit: Option<i64>,
+) -> Result<Vec<HistoryRow>, String> {
+    require_main_window(&window)?;
     state
         .db
         .list_history(limit.unwrap_or(20))
@@ -907,8 +1150,275 @@ fn history_list(state: State<'_, HostState>, limit: Option<i64>) -> Result<Vec<H
 }
 
 #[tauri::command]
-fn playback_shm_stats(state: State<'_, HostState>) -> Option<PlayerShmSnapshot> {
+fn playback_shm_stats(window: tauri::WebviewWindow, state: State<'_, HostState>) -> Option<PlayerShmSnapshot> {
+    if !matches!(window.label(), "main" | "fullscreen-overlay") {
+        return None;
+    }
     state.player.shm_stats()
+}
+
+#[cfg(windows)]
+fn raise_overlay_topmost_noactivate(win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, WS_EX_NOACTIVATE,
+    };
+    if let Ok(hwnd) = win.hwnd() {
+        let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let ex = GetWindowLongPtrW(raw, GWL_EXSTYLE);
+            if (ex & (WS_EX_NOACTIVATE as isize)) == 0 {
+                SetWindowLongPtrW(raw, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE as isize));
+            }
+            SetWindowPos(
+                raw,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_overlay_topmost_noactivate(_win: &tauri::WebviewWindow) {}
+
+fn position_overlay_to_monitor(app: &tauri::AppHandle, ov: &tauri::WebviewWindow) {
+    let monitor = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| ov.primary_monitor().ok().flatten());
+    if let Some(mon) = monitor {
+        let pos = mon.position();
+        let size = mon.size();
+        let _ = ov.set_position(tauri::Position::Physical(*pos));
+        let _ = ov.set_size(tauri::Size::Physical(*size));
+    }
+}
+
+fn push_state_to_overlay_window(ov: &tauri::WebviewWindow, state_json: &str) {
+    if let Ok(encoded) = serde_json::to_string(state_json) {
+        let script = format!(
+            "window.dispatchEvent(new CustomEvent('fnd:fs-overlay-state', {{ detail: {encoded} }}));"
+        );
+        let _ = ov.eval(&script);
+    }
+}
+
+fn spawn_fullscreen_cursor_watcher(app: tauri::AppHandle, state: &HostState) {
+    {
+        let Ok(mut running) = state.fs_overlay_watcher_lock.lock() else {
+            return;
+        };
+        if *running {
+            return;
+        }
+        *running = true;
+    }
+    let active = Arc::clone(&state.fs_overlay_active);
+    let shown = Arc::clone(&state.fs_overlay_shown);
+    let watcher_lock = Arc::clone(&state.fs_overlay_watcher_lock);
+    let state_buf = Arc::clone(&state.fs_overlay_state_json);
+
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::POINT;
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            let mut last_pt = POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut last_pt);
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(85));
+                if !active.load(Ordering::SeqCst) {
+                    if let Ok(mut running) = watcher_lock.lock() {
+                        if !active.load(Ordering::SeqCst) {
+                            *running = false;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let mut cur = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut cur) } == 0 {
+                    continue;
+                }
+                let dx = (cur.x - last_pt.x).abs();
+                let dy = (cur.y - last_pt.y).abs();
+                if dx + dy >= 10 {
+                    last_pt = cur;
+                    if !shown.load(Ordering::SeqCst) {
+                        if let Some(ov) = app.get_webview_window("fullscreen-overlay") {
+                            position_overlay_to_monitor(&app, &ov);
+                            let _ = ov.show();
+                            raise_overlay_topmost_noactivate(&ov);
+                            shown.store(true, Ordering::SeqCst);
+                            if let Ok(guard) = state_buf.lock() {
+                                if !guard.is_empty() {
+                                    push_state_to_overlay_window(&ov, &guard);
+                                }
+                            }
+                            let _ = ov.eval("window.dispatchEvent(new CustomEvent('fnd:fs-overlay-wake'));");
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(mut running) = watcher_lock.lock() {
+                *running = false;
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn fullscreen_overlay_set(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+    visible: bool,
+    state_json: Option<String>,
+) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("Forbidden: fullscreen_overlay_set restricted to main window".into());
+    }
+    if let Some(ref s) = state_json {
+        if s.len() <= 256 * 1024 {
+            if let Ok(mut guard) = state.fs_overlay_state_json.lock() {
+                *guard = s.clone();
+            }
+        }
+    }
+    if !visible {
+        state.fs_overlay_active.store(false, Ordering::SeqCst);
+        state.fs_overlay_shown.store(false, Ordering::SeqCst);
+        if let Some(ov) = app.get_webview_window("fullscreen-overlay") {
+            let _ = ov.hide();
+        }
+        return Ok(true);
+    }
+
+    state.fs_overlay_active.store(true, Ordering::SeqCst);
+    let ov = if let Some(existing) = app.get_webview_window("fullscreen-overlay") {
+        existing
+    } else {
+        WebviewWindowBuilder::new(
+            &app,
+            "fullscreen-overlay",
+            WebviewUrl::App("index.html#/fullscreen-overlay".into()),
+        )
+        .title("Free New Desk Fullscreen Controls")
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .focused(false)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("Failed to create fullscreen overlay window: {e}"))?
+    };
+
+    position_overlay_to_monitor(&app, &ov);
+    let _ = ov.show();
+    raise_overlay_topmost_noactivate(&ov);
+    state.fs_overlay_shown.store(true, Ordering::SeqCst);
+    if let Some(ref s) = state_json {
+        push_state_to_overlay_window(&ov, s);
+    }
+    let _ = ov.eval("window.dispatchEvent(new CustomEvent('fnd:fs-overlay-wake'));");
+    spawn_fullscreen_cursor_watcher(app, &state);
+    Ok(true)
+}
+
+#[tauri::command]
+fn fullscreen_overlay_hide_temp(
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+) -> Result<bool, String> {
+    if window.label() != "fullscreen-overlay" {
+        return Err("Forbidden".into());
+    }
+    state.fs_overlay_shown.store(false, Ordering::SeqCst);
+    let _ = window.hide();
+    Ok(true)
+}
+
+#[tauri::command]
+fn fullscreen_overlay_sync_state(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+    state_json: String,
+) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("Forbidden".into());
+    }
+    if state_json.len() > 256 * 1024 {
+        return Err("Overlay state too large".into());
+    }
+    if let Ok(mut guard) = state.fs_overlay_state_json.lock() {
+        *guard = state_json.clone();
+    }
+    if state.fs_overlay_shown.load(Ordering::Relaxed) {
+        if let Some(ov) = app.get_webview_window("fullscreen-overlay") {
+            push_state_to_overlay_window(&ov, &state_json);
+        }
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn fullscreen_overlay_get_state(
+    window: tauri::WebviewWindow,
+    state: State<'_, HostState>,
+) -> Result<String, String> {
+    if !matches!(window.label(), "main" | "fullscreen-overlay") {
+        return Err("Forbidden".into());
+    }
+    let text = state
+        .fs_overlay_state_json
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Ok(text)
+}
+
+#[tauri::command]
+fn fullscreen_overlay_send_action(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    action: Value,
+) -> Result<bool, String> {
+    if window.label() != "fullscreen-overlay" {
+        return Err("Forbidden".into());
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(encoded) = serde_json::to_string(&action) {
+            let script = format!(
+                "window.dispatchEvent(new CustomEvent('fnd:fs-overlay-cmd', {{ detail: {encoded} }}));"
+            );
+            let _ = main_win.eval(&script);
+        }
+    }
+    Ok(true)
+}
+
+fn is_path_inside_dir(candidate: &str, base_dir: &PathBuf) -> bool {
+    let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        return false;
+    };
+    let Ok(canon_target) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_target.starts_with(&canon_base)
 }
 
 #[tauri::command]
@@ -917,15 +1427,90 @@ async fn playback_control(
     state: State<'_, HostState>,
     command: Value,
 ) -> Result<Value, String> {
+    require_main_window(&window)?;
     let cmd_name = command.get("command").and_then(|v| v.as_str()).unwrap_or("");
+    const ALLOWED_PLAYER_CMDS: &[&str] = &[
+        "play",
+        "pause",
+        "toggle-pause",
+        "stop",
+        "seek",
+        "seek-relative",
+        "volume",
+        "mute",
+        "speed",
+        "aspect",
+        "aspect-ratio",
+        "aspect-mode",
+        "hwdec",
+        "audio-track",
+        "audio-delay",
+        "audio-lang",
+        "audio-filter",
+        "subtitle-track",
+        "secondary-subtitle-track",
+        "subtitle-add",
+        "subtitle-remove",
+        "subtitle-delay",
+        "subtitle-style",
+        "danmaku-overlay",
+        "video-transform",
+        "tone-mapping",
+        "cache-preset",
+        "ab-loop",
+        "osd-text",
+        "window-sync",
+        "fullscreen",
+        "pip",
+    ];
+    if !ALLOWED_PLAYER_CMDS.contains(&cmd_name) {
+        return Err(format!("Unsupported or restricted player command: {cmd_name}"));
+    }
     if cmd_name == "subtitle-add" {
-        let target = command.get("value").and_then(|v| v.as_str()).unwrap_or("");
-        ssrf_proxy::validate_outbound_url(target, false, None)?;
+        let target = command.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let lower = target.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            ssrf_proxy::validate_outbound_url(target, false, None)?;
+        } else {
+            let ext = std::path::Path::new(target)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            if !native_subtitle::is_supported_subtitle_ext(ext) {
+                return Err("Forbidden: unsupported subtitle file format".into());
+            }
+            let managed_dir = state.user_data_dir.join("subtitles");
+            let in_managed = is_path_inside_dir(target, &managed_dir);
+            let authorized = if in_managed {
+                true
+            } else {
+                state.authorized_read_paths.lock().await.contains(target)
+            };
+            if !authorized {
+                return Err("Forbidden: local subtitle must be managed or selected by user".into());
+            }
+        }
+    }
+    if cmd_name == "danmaku-overlay" {
+        if let Some(path_str) = command.get("path").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let danmaku_dir = state.user_data_dir.join("cache").join("danmaku");
+            let ext_ok = std::path::Path::new(path_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ass"));
+            if !ext_ok || !is_path_inside_dir(path_str, &danmaku_dir) {
+                return Err("Forbidden: danmaku overlay path must reside inside managed cache/danmaku/*.ass".into());
+            }
+        }
     }
     let is_visible_sync = cmd_name == "window-sync"
         && command.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
     #[cfg(windows)]
-    let parent_hwnd: u64 = window.hwnd().map(|h| h.0 as u64).unwrap_or(0);
+    let parent_hwnd: u64 = if window.label() == "main" {
+        window.hwnd().map(|h| h.0 as u64).unwrap_or(0)
+    } else {
+        0
+    };
     #[cfg(windows)]
     if parent_hwnd != 0 {
         state.player.set_parent_hwnd(parent_hwnd);
@@ -935,7 +1520,7 @@ async fn playback_control(
         .await
         .map_err(|e| format!("Player control join error: {e}"))??;
     #[cfg(windows)]
-    if is_visible_sync {
+    if is_visible_sync && parent_hwnd != 0 {
         ensure_player_child_above_webview(parent_hwnd, state.player.child_pid());
     }
     Ok(res)
@@ -980,6 +1565,7 @@ async fn playback_load(
     state: State<'_, HostState>,
     params: Value,
 ) -> Result<Value, String> {
+    require_main_window(&window)?;
     #[cfg(windows)]
     if let Ok(hwnd) = window.hwnd() {
         state.player.set_parent_hwnd(hwnd.0 as u64);
@@ -997,10 +1583,28 @@ async fn source_runtime_status(state: State<'_, HostState>) -> Result<RuntimeBac
 
 #[tauri::command]
 async fn sidecar_invoke(
+    window: tauri::WebviewWindow,
     state: State<'_, HostState>,
     method: String,
     params: Value,
 ) -> Result<Value, String> {
+    require_main_window(&window)?;
+    if matches!(method.as_str(), "diagnostics:export" | "source:exportAudit" | "source:reviewExecutable") {
+        if let Some(sp) = params.get("savePath").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let ok = state.authorized_save_paths.lock().await.remove(sp);
+            if !ok {
+                return Err("Forbidden: export path must be selected via native save dialog".into());
+            }
+        }
+    }
+    if matches!(method.as_str(), "music:chooseArtwork" | "subtitle:bindLocal" | "danmaku:importFile") {
+        if let Some(fp) = params.get("filePath").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            let ok = state.authorized_read_paths.lock().await.remove(fp);
+            if !ok {
+                return Err("Forbidden: local file must be selected via native file dialog or dropped onto window".into());
+            }
+        }
+    }
     state.dispatcher.dispatch(method, params).await
 }
 
@@ -1075,27 +1679,35 @@ fn main() {
             let log_dir = user_data.join("logs");
             let _ = std::fs::create_dir_all(&log_dir);
             let boot_info = format!(
-                "boot version={} route=route-b-pure-rust-quickjs zeroNode=true userData={:?} resourceDir={:?} playerExeExists={} dbSchema={}\n",
+                "boot version={} route=route-b-pure-rust-quickjs zeroNode=true playerExeExists={} dbSchema={}\n",
                 env!("CARGO_PKG_VERSION"),
-                user_data,
-                resource_dir,
                 player_exe_ok,
                 db.schema_version().unwrap_or(0)
             );
             let _ = std::fs::write(log_dir.join("tauri-host.log"), boot_info);
 
-            let http_client = reqwest::Client::builder()
+            let http_client = ssrf_proxy::build_safe_http_client(
+                ssrf_proxy::OutboundPolicy::AllowLanNoLoopback,
+                false,
+                5,
+            );
+            let public_http_client = ssrf_proxy::build_safe_http_client(
+                ssrf_proxy::OutboundPolicy::PublicOnly,
+                false,
+                5,
+            );
+            let companion_image_client = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(5))
                 .timeout(std::time::Duration::from_secs(15))
-                .pool_max_idle_per_host(12)
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new());
 
             let dispatcher = Arc::new(NativeDispatcher::new(
                 Arc::clone(&db),
                 Arc::clone(&images),
-                http_client.clone(),
+                http_client,
                 user_data.clone(),
                 resource_dir.clone(),
             ));
@@ -1104,12 +1716,20 @@ fn main() {
                 user_data_dir: user_data,
                 db,
                 images,
-                http_client,
+                public_http_client,
+                companion_image_client,
                 router,
                 dispatcher,
                 player,
                 sniff_waiters: Arc::new(AsyncMutex::new(HashMap::new())),
+                sniff_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SNIFFERS)),
+                authorized_save_paths: Arc::new(AsyncMutex::new(HashSet::new())),
+                authorized_read_paths: Arc::new(AsyncMutex::new(HashSet::new())),
                 migrated_credentials: migrated,
+                fs_overlay_active: Arc::new(AtomicBool::new(false)),
+                fs_overlay_shown: Arc::new(AtomicBool::new(false)),
+                fs_overlay_watcher_lock: Arc::new(StdMutex::new(false)),
+                fs_overlay_state_json: Arc::new(StdMutex::new(String::new())),
             });
 
             // Build native Windows system tray icon + quick navigation menu.
@@ -1169,8 +1789,10 @@ fn main() {
         })
         .register_asynchronous_uri_scheme_protocol("fnd-image", |ctx, request, responder| {
             let state = ctx.app_handle().state::<HostState>();
+            let db = Arc::clone(&state.db);
             let images = Arc::clone(&state.images);
-            let client = state.http_client.clone();
+            let public_client = state.public_http_client.clone();
+            let companion_client = state.companion_image_client.clone();
             let raw_path = request.uri().path().to_string();
             tauri::async_runtime::spawn(async move {
                 let respond_err = |status: u16| {
@@ -1179,14 +1801,17 @@ fn main() {
                         .body(Vec::new())
                         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
                 };
-                // 1. Direct cache key hit (legacy format)
-                let direct_key = raw_path.trim_start_matches('/');
-                if !direct_key.is_empty() && !direct_key.contains('/') {
-                    if let Some(hit) = images.get(direct_key) {
+                // 1. Direct cache key hit (strict 64-char lowercase SHA-256 hex only)
+                let direct_key = raw_path.trim_start_matches('/').to_string();
+                if ImageCacheProtocol::is_valid_cache_key(&direct_key) {
+                    let imgs_c = Arc::clone(&images);
+                    let key_c = direct_key.clone();
+                    if let Ok(Some(hit)) = tauri::async_runtime::spawn_blocking(move || imgs_c.get(&key_c)).await {
                         responder.respond(
                             tauri::http::Response::builder()
                                 .status(200)
                                 .header("content-type", hit.content_type)
+                                .header("x-content-type-options", "nosniff")
                                 .header("cache-control", "public, max-age=86400")
                                 .body(hit.bytes)
                                 .unwrap_or_else(|_| respond_err(500)),
@@ -1200,44 +1825,59 @@ fn main() {
                     return;
                 };
                 let (remote_url, custom_headers) = parse_tvbox_image_url(&raw_remote_url);
-                if ssrf_proxy::validate_outbound_url(&remote_url, true, None).is_err() {
+                let is_companion = is_configured_companion_image_url(&db, &remote_url);
+                if !is_companion && ssrf_proxy::validate_outbound_url(&remote_url, true, None).is_err() {
                     responder.respond(respond_err(403));
                     return;
                 }
+                let active_client = if is_companion { &companion_client } else { &public_client };
                 let cache_key = ImageCacheProtocol::cache_key(&format!("{source_id}|{remote_url}"));
-                if let Some(hit) = images.get(&cache_key) {
-                    responder.respond(
-                        tauri::http::Response::builder()
-                            .status(200)
-                            .header("content-type", hit.content_type)
-                            .header("cache-control", "public, max-age=86400")
-                            .body(hit.bytes)
-                            .unwrap_or_else(|_| respond_err(500)),
-                    );
-                    return;
-                }
-                let mut result = fetch_validated_raster(&client, &remote_url, &custom_headers, None).await;
-                if result.is_err() {
-                    if let Some(nested) = extract_nested_image_url(&remote_url) {
-                        result = fetch_validated_raster(&client, &nested, &custom_headers, None).await;
+                {
+                    let imgs_c = Arc::clone(&images);
+                    let key_c = cache_key.clone();
+                    if let Ok(Some(hit)) = tauri::async_runtime::spawn_blocking(move || imgs_c.get(&key_c)).await {
+                        responder.respond(
+                            tauri::http::Response::builder()
+                                .status(200)
+                                .header("content-type", hit.content_type)
+                                .header("x-content-type-options", "nosniff")
+                                .header("cache-control", "public, max-age=86400")
+                                .body(hit.bytes)
+                                .unwrap_or_else(|_| respond_err(500)),
+                        );
+                        return;
                     }
                 }
-                if matches!(result, Err(403 | 418 | 404)) {
+                let mut result = fetch_validated_raster(active_client, &remote_url, &custom_headers, None, is_companion).await;
+                if result.is_err() && !is_companion {
+                    if let Some(nested) = extract_nested_image_url(&remote_url) {
+                        result = fetch_validated_raster(&public_client, &nested, &custom_headers, None, false).await;
+                    }
+                }
+                if !is_companion && matches!(result, Err(403 | 418 | 404)) {
                     let has_custom_ref = custom_headers.keys().any(|k| k.eq_ignore_ascii_case("referer"));
                     if has_custom_ref {
-                        result = fetch_validated_raster(&client, &remote_url, &custom_headers, Some(None)).await;
+                        result = fetch_validated_raster(&public_client, &remote_url, &custom_headers, Some(None), false).await;
                     } else if let Ok(parsed) = url::Url::parse(&remote_url) {
                         let origin_ref = format!("{}://{}/", parsed.scheme(), parsed.host_str().unwrap_or(""));
-                        result = fetch_validated_raster(&client, &remote_url, &custom_headers, Some(Some(origin_ref.as_str()))).await;
+                        result = fetch_validated_raster(&public_client, &remote_url, &custom_headers, Some(Some(origin_ref.as_str())), false).await;
                     }
                 }
                 match result {
                     Ok((vec_bytes, safe_mime)) => {
-                        let _ = images.put(&cache_key, vec_bytes.clone(), &safe_mime);
+                        let imgs_c = Arc::clone(&images);
+                        let key_c = cache_key.clone();
+                        let put_bytes = vec_bytes.clone();
+                        let put_mime = safe_mime.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            let _ = imgs_c.put(&key_c, put_bytes, &put_mime);
+                        })
+                        .await;
                         responder.respond(
                             tauri::http::Response::builder()
                                 .status(200)
                                 .header("content-type", safe_mime)
+                                .header("x-content-type-options", "nosniff")
                                 .header("cache-control", "public, max-age=86400")
                                 .body(vec_bytes)
                                 .unwrap_or_else(|_| respond_err(500)),
@@ -1251,10 +1891,52 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let tauri::WindowEvent::Destroyed = event {
-                    let state = window.state::<HostState>();
-                    state.player.shutdown();
-                    state.dispatcher.local_android.shutdown_sync();
+                match event {
+                    tauri::WindowEvent::Destroyed => {
+                        let state = window.state::<HostState>();
+                        state.fs_overlay_active.store(false, Ordering::SeqCst);
+                        state.fs_overlay_shown.store(false, Ordering::SeqCst);
+                        state.player.shutdown();
+                        state.dispatcher.local_android.shutdown_sync();
+                        if let Some(ov) = window.app_handle().get_webview_window("fullscreen-overlay") {
+                            let _ = ov.close();
+                        }
+                    }
+                    tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                        let mut sub_paths: Vec<String> = Vec::new();
+                        for p in paths {
+                            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+                            if native_subtitle::is_supported_subtitle_ext(ext) {
+                                sub_paths.push(p.to_string_lossy().into_owned());
+                            }
+                        }
+                        if !sub_paths.is_empty() {
+                            let state = window.state::<HostState>();
+                            let auth = Arc::clone(&state.authorized_read_paths);
+                            let app_handle = window.app_handle().clone();
+                            let list = sub_paths.clone();
+                            tauri::async_runtime::spawn(async move {
+                                {
+                                    let mut set = auth.lock().await;
+                                    if set.len() >= 64 {
+                                        set.clear();
+                                    }
+                                    for item in &list {
+                                        set.insert(item.clone());
+                                    }
+                                }
+                                if let Some(main_win) = app_handle.get_webview_window("main") {
+                                    if let Ok(json_paths) = serde_json::to_string(&list) {
+                                        let script = format!(
+                                            "window.dispatchEvent(new CustomEvent('fnd:subtitle-dropped', {{ detail: {json_paths} }}));"
+                                        );
+                                        let _ = main_win.eval(&script);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -1272,13 +1954,17 @@ fn main() {
             app_get_info,
             app_action,
             cred_protect,
-            cred_unprotect,
             sniff_report,
             playback_sniff_url,
             settings_list,
             settings_set,
             history_list,
             playback_shm_stats,
+            fullscreen_overlay_set,
+            fullscreen_overlay_hide_temp,
+            fullscreen_overlay_sync_state,
+            fullscreen_overlay_get_state,
+            fullscreen_overlay_send_action,
             playback_control,
             playback_query,
             playback_load,

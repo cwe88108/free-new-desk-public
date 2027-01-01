@@ -116,6 +116,7 @@ final class SpiderRuntimeBridge {
         String sourceId,
         String jarUrl,
         String jarMd5,
+        String jarSha256,
         String className,
         String ext,
         Map<String, String> headers
@@ -124,7 +125,7 @@ final class SpiderRuntimeBridge {
         if (jarUrl == null || jarUrl.isEmpty()) throw new IllegalArgumentException("jarUrl required");
         ensureQuickJsInitialized();
         String resolvedClass = normalizeClassName(className);
-        LoadedJar jar = getOrLoadJar(jarUrl, jarMd5, headers);
+        LoadedJar jar = getOrLoadJar(jarUrl, jarMd5, jarSha256, headers);
         Object lock = sourceInitLocks.computeIfAbsent(sourceId, k -> new Object());
         synchronized (lock) {
             // Re-check secondary loader in case Init populated it asynchronously.
@@ -229,21 +230,30 @@ final class SpiderRuntimeBridge {
 
     Object[] invokeProxy(String sourceId, Map<String, String> params) throws Exception {
         List<SpiderEntry> candidates = new ArrayList<>();
+        boolean pinnedSource = false;
         if (sourceId != null && !sourceId.isEmpty()) {
             SpiderEntry exact = spiderMap.get(sourceId);
-            if (exact != null) candidates.add(exact);
+            if (exact != null) {
+                candidates.add(exact);
+                pinnedSource = true;
+            }
         }
-        List<String> orderSnapshot;
-        synchronized (recentSourceOrder) {
-            orderSnapshot = new ArrayList<>(recentSourceOrder);
-        }
-        Collections.reverse(orderSnapshot);
-        for (String sid : orderSnapshot) {
-            SpiderEntry e = spiderMap.get(sid);
-            if (e != null && !candidates.contains(e)) candidates.add(e);
-        }
-        for (SpiderEntry e : spiderMap.values()) {
-            if (!candidates.contains(e)) candidates.add(e);
+        // Only fall back across recent sources when the caller did not pin an active sourceId
+        // (e.g. relative URLs emitted by an embedded web config page). This prevents cross-JAR
+        // cookie / auth leakage between unrelated sources.
+        if (!pinnedSource) {
+            List<String> orderSnapshot;
+            synchronized (recentSourceOrder) {
+                orderSnapshot = new ArrayList<>(recentSourceOrder);
+            }
+            Collections.reverse(orderSnapshot);
+            for (String sid : orderSnapshot) {
+                SpiderEntry e = spiderMap.get(sid);
+                if (e != null && !candidates.contains(e)) candidates.add(e);
+            }
+            for (SpiderEntry e : spiderMap.values()) {
+                if (!candidates.contains(e)) candidates.add(e);
+            }
         }
 
         Throwable lastError = null;
@@ -264,12 +274,14 @@ final class SpiderRuntimeBridge {
             }
         }
 
-        // Fallback across any loaded JARs even if no SpiderEntry matched
-        for (LoadedJar jar : jarMap.values()) {
-            Object[] staticRes = tryStaticProxy(jar.spiderLoader, triedProxyLoaders, params);
-            if (staticRes != null) return staticRes;
-            staticRes = tryStaticProxy(jar.primaryLoader, triedProxyLoaders, params);
-            if (staticRes != null) return staticRes;
+        // Only scan unattached JARs when no sourceId was pinned.
+        if (!pinnedSource) {
+            for (LoadedJar jar : jarMap.values()) {
+                Object[] staticRes = tryStaticProxy(jar.spiderLoader, triedProxyLoaders, params);
+                if (staticRes != null) return staticRes;
+                staticRes = tryStaticProxy(jar.primaryLoader, triedProxyLoaders, params);
+                if (staticRes != null) return staticRes;
+            }
         }
 
         if (lastError != null) {
@@ -317,6 +329,7 @@ final class SpiderRuntimeBridge {
         recentSourceOrder.clear();
         jarMap.clear();
         deleteTreeQuietly(jarCacheDir, false);
+        deleteTreeQuietly(dexOptDir, false);
         deleteTreeQuietly(nativeLibCacheDir, false);
     }
 
@@ -333,8 +346,9 @@ final class SpiderRuntimeBridge {
         return entry;
     }
 
-    private LoadedJar getOrLoadJar(String jarUrl, String jarMd5, Map<String, String> headers) throws Exception {
-        String key = sha256Hex(jarUrl + "\0" + (jarMd5 == null ? "" : jarMd5.toLowerCase(Locale.ROOT)));
+    private LoadedJar getOrLoadJar(String jarUrl, String jarMd5, String jarSha256, Map<String, String> headers) throws Exception {
+        String normSha = jarSha256 == null ? "" : jarSha256.trim().toLowerCase(Locale.ROOT);
+        String key = sha256Hex(jarUrl + "\0" + (jarMd5 == null ? "" : jarMd5.toLowerCase(Locale.ROOT)) + "\0" + normSha);
         LoadedJar existing = jarMap.get(key);
         if (existing != null && existing.jarFile.isFile()) return existing;
 
@@ -346,6 +360,12 @@ final class SpiderRuntimeBridge {
             File cached = new File(jarCacheDir, key + ".jar");
             if (!cached.isFile() || cached.length() < 22) {
                 byte[] raw = downloadBytes(jarUrl, headers);
+                if (!normSha.isEmpty()) {
+                    String actualSha = sha256HexBytes(raw);
+                    if (!actualSha.equalsIgnoreCase(normSha)) {
+                        throw new IOException("JAR SHA-256 verification failed: expected " + normSha + ", got " + actualSha);
+                    }
+                }
                 // TVBox configs often leave stale ;md5; values after upstream jar updates;
                 // strip wrapper bytes cleanly without hard-failing on stale config MD5 hints.
                 byte[] cleanZip = JarArchiveExtractor.extractZipPayload(raw, null);
@@ -604,42 +624,64 @@ final class SpiderRuntimeBridge {
     }
 
     private static byte[] downloadBytes(String rawUrl, Map<String, String> headers) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(rawUrl).openConnection();
-        conn.setInstanceFollowRedirects(true);
-        conn.setConnectTimeout(15_000);
-        conn.setReadTimeout(35_000);
-        conn.setRequestProperty("User-Agent", DEFAULT_UA);
-        if (headers != null) {
-            for (Map.Entry<String, String> e : headers.entrySet()) {
-                if (e.getKey() != null && e.getValue() != null) {
-                    conn.setRequestProperty(e.getKey(), e.getValue());
+        URL current = new URL(rawUrl);
+        for (int hops = 0; hops < 6; hops++) {
+            String proto = current.getProtocol() == null ? "" : current.getProtocol().toLowerCase(Locale.ROOT);
+            if (!"http".equals(proto) && !"https".equals(proto)) {
+                throw new IOException("Unsupported JAR URL scheme: " + proto);
+            }
+            HttpURLConnection conn = (HttpURLConnection) current.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(15_000);
+            conn.setReadTimeout(35_000);
+            conn.setRequestProperty("User-Agent", DEFAULT_UA);
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if (e.getKey() != null && e.getValue() != null) {
+                        conn.setRequestProperty(e.getKey(), e.getValue());
+                    }
                 }
             }
-        }
-        int code = conn.getResponseCode();
-        if (code < 200 || code >= 300) {
-            throw new IOException("JAR download failed: HTTP " + code);
-        }
-        try (InputStream in = conn.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[16_384];
-            int n;
-            int total = 0;
-            while ((n = in.read(buf)) >= 0) {
-                total += n;
-                if (total > 32 * 1024 * 1024) throw new IOException("JAR exceeds 32 MiB limit");
-                out.write(buf, 0, n);
+            try {
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) {
+                        throw new IOException("JAR redirect missing Location header");
+                    }
+                    current = new URL(current, loc.trim());
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    throw new IOException("JAR download failed: HTTP " + code);
+                }
+                try (InputStream in = conn.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[16_384];
+                    int n;
+                    int total = 0;
+                    while ((n = in.read(buf)) >= 0) {
+                        total += n;
+                        if (total > 32 * 1024 * 1024) throw new IOException("JAR exceeds 32 MiB limit");
+                        out.write(buf, 0, n);
+                    }
+                    return out.toByteArray();
+                }
+            } finally {
+                conn.disconnect();
             }
-            return out.toByteArray();
-        } finally {
-            conn.disconnect();
         }
+        throw new IOException("JAR download exceeded redirect limit");
     }
 
-    private static String sha256Hex(String input) throws Exception {
+    private static String sha256HexBytes(byte[] data) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+        byte[] digest = md.digest(data);
         StringBuilder sb = new StringBuilder(digest.length * 2);
         for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
         return sb.toString();
+    }
+
+    private static String sha256Hex(String input) throws Exception {
+        return sha256HexBytes(input.getBytes(StandardCharsets.UTF_8));
     }
 }

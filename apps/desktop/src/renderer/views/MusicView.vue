@@ -17,7 +17,7 @@ import {
   seekPlayback,
 } from '../stores/playback-clock.js';
 import MusicArtwork from '../components/MusicArtwork.vue';
-import { adjacentMusicId } from '../stores/music-playback.js';
+import { adjacentMusicId, readQueue, writeQueue } from '../stores/music-playback.js';
 import MusicIcon from '../components/MusicIcon.vue';
 
 const lyricTimeBase = ref<'track' | 'file'>('track');
@@ -203,15 +203,10 @@ function formatTime(value: number | undefined) {
   return `${Math.floor(total / 60).toString().padStart(2, '0')}:${(total % 60).toString().padStart(2, '0')}`;
 }
 function persistQueue() {
-  localStorage.setItem('music.queue', JSON.stringify(queueIds.value.slice(0, 2000)));
+  queueIds.value = writeQueue(queueIds.value);
 }
 function restoreQueue() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem('music.queue') ?? '[]') as unknown;
-    if (Array.isArray(parsed)) queueIds.value = parsed.filter((item): item is string => typeof item === 'string').slice(0, 2000);
-  } catch {
-    queueIds.value = [];
-  }
+  queueIds.value = [...readQueue()];
 }
 function readProgress(): Record<string, number> {
   try {
@@ -236,9 +231,35 @@ function resetTrackScroll() {
 function onTrackScroll(event: Event) {
   trackScrollTop.value = (event.currentTarget as HTMLElement).scrollTop;
 }
+function stopSourceScanPoll() {
+  if (sourceTimer) {
+    clearInterval(sourceTimer);
+    sourceTimer = undefined;
+  }
+}
+function ensureSourceScanPoll() {
+  if (sourceTimer || disposed) return;
+  sourceTimer = setInterval(() => {
+    void loadSources()
+      .then(() => {
+        if (disposed) return;
+        const scanningNow = sources.value.some((s) => s.scanState === 'scanning');
+        if (scanningNow || wasScanning) {
+          wasScanning = scanningNow;
+          void refreshLibrary().catch(() => undefined);
+        }
+        if (!scanningNow) stopSourceScanPoll();
+      })
+      .catch(() => undefined);
+  }, 3000);
+}
 async function loadSources() {
   sources.value = await window.desktop.music.listSources();
-  if (sources.value.some((item) => item.scanState === 'scanning')) wasScanning = true;
+  const scanningNow = sources.value.some((item) => item.scanState === 'scanning');
+  if (scanningNow) {
+    wasScanning = true;
+    ensureSourceScanPoll();
+  }
   if (sourceId.value && !sources.value.some((item) => item.id === sourceId.value)) sourceId.value = '';
 }
 function catalogQuery(after = '') {
@@ -609,20 +630,10 @@ onMounted(async () => {
     if (track) current.value = track;
   }
   if (current.value) void loadNowPlayingAssets(current.value);
-  sourceTimer = setInterval(() => {
-    void loadSources()
-      .then(() => {
-        if (disposed) return;
-        if (sources.value.some((s) => s.scanState === 'scanning') || wasScanning) {
-          wasScanning = sources.value.some((s) => s.scanState === 'scanning');
-          void refreshLibrary().catch(() => undefined);
-        }
-      })
-      .catch(() => undefined);
-  }, 3000);
+  if (sources.value.some((s) => s.scanState === 'scanning')) ensureSourceScanPoll();
   timer = setInterval(() => {
-    void poll();
-  }, 275);
+    if (runtime.value.domain === 'music') void poll();
+  }, 500);
   void poll();
 });
 

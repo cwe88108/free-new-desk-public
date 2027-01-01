@@ -81,6 +81,7 @@ const systemItems=[
   {key:'settings',path:'/settings',label:'设置',icon:'nav-settings'}
 ] as const;
 const current=computed(()=>route.path);
+const isFullscreenOverlayRoute=computed(()=>route.path==='/fullscreen-overlay');
 async function navigate(path:string){
   menuOpen.value=false;
   if(navigatingPath.value||current.value===path)return;
@@ -119,6 +120,7 @@ const nowPlayingVisible=computed(()=>Boolean(playerReachable.value&&playerStats.
 function focusPageSearch(event:KeyboardEvent){if(!(event.ctrlKey||event.metaKey)||event.key.toLowerCase()!=='f')return;const target=event.target as HTMLElement|null;if(target&&['INPUT','SELECT','TEXTAREA'].includes(target.tagName))return;const input=document.querySelector<HTMLElement>('.content [data-search-input]:not([disabled])');if(!input)return;event.preventDefault();menuOpen.value=false;input.focus();input.scrollIntoView({block:'nearest'});}
 
 onMounted(async()=>{
+  if(route.path==='/fullscreen-overlay')return;
   const pageState=usePageStateStore();
   removeSourcesListener=window.desktop.source.onChanged(()=>{for(const key of ['vod','live','search'])pageState.clear(key);});
   startMusicPlaybackController();
@@ -136,6 +138,8 @@ onBeforeUnmount(()=>{stopMusicPlaybackController();removeSourcesListener?.();rem
 </script>
 
 <template>
+  <RouterView v-if="isFullscreenOverlayRoute"/>
+  <template v-else>
   <div class="app-shell">
     <header class="titlebar">
       <div class="app-brand">
@@ -207,7 +211,16 @@ onBeforeUnmount(()=>{stopMusicPlaybackController();removeSourcesListener?.();rem
   </div>
   <ToastHost/>
   <CommandPalette/>
+  </template>
 </template>
+<style>
+html.fs-overlay-mode,
+body.fs-overlay-mode,
+body.fs-overlay-mode #app {
+  background: transparent !important;
+  overflow: hidden !important;
+}
+</style>
 <style scoped>
 .title-actions{position:relative;margin-left:auto;align-self:center;-webkit-app-region:no-drag}.title-menu-button{width:38px;height:30px;border:0;border-radius:7px;background:transparent;font-weight:800;letter-spacing:2px}.title-menu{position:absolute;right:8px;top:34px;z-index:1000;min-width:140px;padding:6px;border:1px solid var(--line);border-radius:10px;background:var(--surface);box-shadow:0 12px 30px rgba(0,0,0,.18)}.title-menu button{display:block;width:100%;padding:8px 10px;border:0;border-radius:6px;background:transparent;text-align:left}.title-menu button:hover{background:var(--surface-2)}.nav-item:disabled{opacity:.6;cursor:wait}.brand-mark svg path{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .now-playing-card{border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:10px 11px;display:grid;gap:8px;flex:none;margin-bottom:2px}

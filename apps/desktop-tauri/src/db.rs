@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use thiserror::Error;
 
 pub const VOD_FAVORITES_KEY: &str = "vod.favorites";
@@ -63,8 +63,87 @@ pub struct AppDatabase {
     l1: RwLock<L1Cache>,
 }
 
+fn is_valid_live_source_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn derive_trust_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "T3_JS" | "T3_JAR" | "T3_PY" | "T4_CATVOD" | "PLUGIN" => "C",
+        _ => "A",
+    }
+}
+
+fn escape_sql_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn normalize_media_title(raw_title: &str) -> String {
+    static BRACKET_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static SUFFIX_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static SPACE_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let bracket_re = BRACKET_RE.get_or_init(|| {
+        regex::Regex::new(r"[【\[\(（][^】\]\)）]{1,24}[】\]\)）]").expect("bracket regex")
+    });
+    let suffix_re = SUFFIX_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:\s*[-·_:|/]?\s*(?:第[0-9一二三四五六七八九十百]+[季部集话期]|S\d{1,2}(?:E\d{1,3})?|(?:4K|8K|2160P|1080P|720P|HDR10\+?|HDR|DV|Dolby|杜比视界|杜比|蓝光|原盘|原画|超清|高清|标清|臻彩|高帧|60FPS|60帧|REMUX|ISO|HD|BD|TC|TS|抢先|未删减|导演剪辑|加长|修复|高码率|国粤双语|国语|粤语|英语|中字|中英双字|双语|字幕|特效字幕)版?|全\d+集|更新至\d+集))+$",
+        )
+        .expect("suffix regex")
+    });
+    let space_re = SPACE_RE.get_or_init(|| regex::Regex::new(r"\s+").expect("space regex"));
+
+    let step1 = bracket_re.replace_all(raw_title.trim(), " ");
+    let step2 = suffix_re.replace(step1.trim(), "");
+    let step3 = space_re.replace_all(step2.trim(), " ");
+    let cleaned = step3.trim_matches(|c: char| matches!(c, ' ' | '-' | '·' | '_' | ':' | '：' | '|' | '/'));
+    if cleaned.is_empty() {
+        raw_title.trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+pub fn skip_memory_key(raw_title: &str) -> String {
+    let base = normalize_media_title(raw_title).to_lowercase();
+    let stripped: String = base.chars().filter(|c| c.is_alphanumeric()).collect();
+    if stripped.is_empty() {
+        raw_title.trim().to_lowercase()
+    } else {
+        stripped
+    }
+}
+
+pub fn extract_episode_number(name: &str) -> Option<u32> {
+    static EP_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = EP_RE.get_or_init(|| {
+        regex::Regex::new(r"(?:第\s*0*(\d+)|[Ee]\s*0*(\d+)|\b0*(\d{1,4})\b)").expect("ep regex")
+    });
+    let caps = re.captures(name)?;
+    let num_str = caps
+        .get(1)
+        .or_else(|| caps.get(2))
+        .or_else(|| caps.get(3))?
+        .as_str();
+    num_str.parse::<u32>().ok().filter(|&n| n > 0)
 }
 
 fn is_config_center_source(name: &str, id: &str, endpoint: &str) -> bool {
@@ -479,8 +558,27 @@ impl AppDatabase {
             "CREATE INDEX IF NOT EXISTS idx_playback_history_played_at ON playback_history(played_at DESC)",
             [],
         )?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS skip_memory (
+                title_key TEXT PRIMARY KEY,
+                display_title TEXT NOT NULL,
+                intro_ms INTEGER NOT NULL DEFAULT 0,
+                outro_ms INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS subtitle_bindings (
+                binding_key TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'local',
+                updated_at TEXT NOT NULL
+            );
+            "#,
+        )?;
         conn.execute(
-            "INSERT OR IGNORE INTO app_migrations(version, applied_at) VALUES(16, datetime('now'))",
+            "INSERT OR IGNORE INTO app_migrations(version, applied_at) VALUES(17, datetime('now'))",
             [],
         )?;
         Ok(())
@@ -819,7 +917,7 @@ impl AppDatabase {
             .find(|s| s.get("id").and_then(Value::as_str) == Some(id)))
     }
 
-    pub fn save_source(&self, source: &Value) -> Result<Value, DbError> {
+    fn bind_and_upsert_source_stmt(stmt: &mut rusqlite::Statement<'_>, source: &Value, now: &str) -> Result<String, DbError> {
         let id = source
             .get("id")
             .and_then(Value::as_str)
@@ -829,7 +927,8 @@ impl AppDatabase {
         let kind = source.get("kind").and_then(Value::as_str).unwrap_or("T1_JSON");
         let endpoint = source.get("endpoint").and_then(Value::as_str).unwrap_or("");
         let enabled = i64::from(source.get("enabled").and_then(Value::as_bool).unwrap_or(true));
-        let trust = source.get("trust").and_then(Value::as_str).unwrap_or("A");
+        // Always derive trust server-side from source kind so renderer cannot forge trust="A" on executable kinds.
+        let trust = derive_trust_for_kind(kind);
         let ext = source.get("ext").and_then(Value::as_str);
         let jar = source.get("jar").and_then(Value::as_str);
         let headers_json = source
@@ -850,33 +949,65 @@ impl AppDatabase {
         let source_label = source.get("sourceLabel").and_then(Value::as_str);
         let imported_at = source.get("importedAt").and_then(Value::as_str);
         let sort_order = source.get("sortOrder").and_then(Value::as_i64);
-        let now = now_iso();
 
+        stmt.execute(params![
+            id, name, kind, endpoint, enabled, trust, ext, jar, headers_json, searchable,
+            categories_json, play_url, player_type, config_shell, config_revision, type4_dialect,
+            import_group_id, source_label, imported_at, sort_order, now
+        ])?;
+        Ok(id.to_string())
+    }
+
+    const UPSERT_SOURCE_SQL: &'static str = "INSERT INTO sources(
+        id, name, kind, endpoint, enabled, trust, ext, jar, headers_json, searchable,
+        categories_json, play_url, player_type, config_shell, config_revision, type4_dialect,
+        import_group_id, source_label, imported_at, sort_order, updated_at
+     ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+     ON CONFLICT(id) DO UPDATE SET
+        name=excluded.name, kind=excluded.kind, endpoint=excluded.endpoint, enabled=excluded.enabled,
+        trust=excluded.trust, ext=excluded.ext, jar=excluded.jar, headers_json=excluded.headers_json,
+        searchable=excluded.searchable, categories_json=excluded.categories_json, play_url=excluded.play_url,
+        player_type=excluded.player_type, config_shell=excluded.config_shell, config_revision=excluded.config_revision,
+        type4_dialect=excluded.type4_dialect, import_group_id=excluded.import_group_id,
+        source_label=excluded.source_label, imported_at=excluded.imported_at,
+        sort_order=COALESCE(excluded.sort_order, sources.sort_order), updated_at=excluded.updated_at";
+
+    pub fn save_source(&self, source: &Value) -> Result<Value, DbError> {
+        let now = now_iso();
+        let id = {
+            let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+            let mut stmt = conn.prepare(Self::UPSERT_SOURCE_SQL)?;
+            Self::bind_and_upsert_source_stmt(&mut stmt, source, &now)?
+        };
+        self.invalidate_l1();
+        Ok(self.get_source(&id)?.unwrap_or_else(|| source.clone()))
+    }
+
+    pub fn save_sources_bulk(&self, sources: &[Value]) -> Result<(), DbError> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
         {
             let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
-            conn.execute(
-                "INSERT INTO sources(
-                    id, name, kind, endpoint, enabled, trust, ext, jar, headers_json, searchable,
-                    categories_json, play_url, player_type, config_shell, config_revision, type4_dialect,
-                    import_group_id, source_label, imported_at, sort_order, updated_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name=excluded.name, kind=excluded.kind, endpoint=excluded.endpoint, enabled=excluded.enabled,
-                    trust=excluded.trust, ext=excluded.ext, jar=excluded.jar, headers_json=excluded.headers_json,
-                    searchable=excluded.searchable, categories_json=excluded.categories_json, play_url=excluded.play_url,
-                    player_type=excluded.player_type, config_shell=excluded.config_shell, config_revision=excluded.config_revision,
-                    type4_dialect=excluded.type4_dialect, import_group_id=excluded.import_group_id,
-                    source_label=excluded.source_label, imported_at=excluded.imported_at,
-                    sort_order=COALESCE(excluded.sort_order, sources.sort_order), updated_at=excluded.updated_at",
-                params![
-                    id, name, kind, endpoint, enabled, trust, ext, jar, headers_json, searchable,
-                    categories_json, play_url, player_type, config_shell, config_revision, type4_dialect,
-                    import_group_id, source_label, imported_at, sort_order, now
-                ],
-            )?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let res = (|| -> Result<(), DbError> {
+                let mut stmt = conn.prepare(Self::UPSERT_SOURCE_SQL)?;
+                for source in sources {
+                    Self::bind_and_upsert_source_stmt(&mut stmt, source, &now)?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
         }
         self.invalidate_l1();
-        Ok(self.get_source(id)?.unwrap_or_else(|| source.clone()))
+        Ok(())
     }
 
     pub fn remove_source(&self, id: &str) -> Result<bool, DbError> {
@@ -1193,7 +1324,7 @@ impl AppDatabase {
         Ok(out)
     }
 
-    pub fn add_history(&self, entry: &Value) -> Result<(), DbError> {
+    pub fn add_history(&self, entry: &Value) -> Result<String, DbError> {
         let id = entry
             .get("id")
             .and_then(Value::as_str)
@@ -1254,7 +1385,7 @@ impl AppDatabase {
         match res {
             Ok(()) => {
                 conn.execute_batch("COMMIT")?;
-                Ok(())
+                Ok(id)
             }
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -1602,8 +1733,8 @@ impl AppDatabase {
         let id = source
             .get("id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| DbError::Validation("直播来源缺少 id".into()))?;
+            .filter(|s| is_valid_live_source_id(s))
+            .ok_or_else(|| DbError::Validation("直播来源 id 仅允许 1-64 位字母、数字、下划线或短横线".into()))?;
         let name = source.get("name").and_then(Value::as_str).unwrap_or(id);
         let endpoint = source.get("endpoint").and_then(Value::as_str).unwrap_or("");
         let enabled = i64::from(source.get("enabled").and_then(Value::as_bool).unwrap_or(true));
@@ -2272,8 +2403,8 @@ impl AppDatabase {
             sql_params.push(SqlValue::Text(sid.to_string()));
         }
         if let Some(term) = query.map(str::trim).filter(|s| !s.is_empty()) {
-            clauses.push("(title LIKE ? OR artist LIKE ? OR album LIKE ?)".into());
-            let pat = format!("%{term}%");
+            clauses.push("(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\' OR album LIKE ? ESCAPE '\\')".into());
+            let pat = format!("%{}%", escape_sql_like(term));
             sql_params.push(SqlValue::Text(pat.clone()));
             sql_params.push(SqlValue::Text(pat.clone()));
             sql_params.push(SqlValue::Text(pat));
@@ -2333,8 +2464,8 @@ impl AppDatabase {
             base_args.push(SqlValue::Text(sid.to_string()));
         }
         if let Some(term) = query_text {
-            clauses.push("(title LIKE ? OR artist LIKE ? OR album LIKE ?)".into());
-            let pat = format!("%{term}%");
+            clauses.push("(title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\' OR album LIKE ? ESCAPE '\\')".into());
+            let pat = format!("%{}%", escape_sql_like(term));
             base_args.push(SqlValue::Text(pat.clone()));
             base_args.push(SqlValue::Text(pat.clone()));
             base_args.push(SqlValue::Text(pat));
@@ -2436,45 +2567,49 @@ impl AppDatabase {
             }
         }
 
+        // Single JOIN query eliminates up to 2,000 N+1 representative-track lookups.
         let mut gstmt = conn.prepare(&format!(
-            "SELECT MIN(id) AS id, {album_key} AS album_key, COUNT(*) AS track_count FROM music_tracks
-             WHERE {where_sql} GROUP BY {album_key} ORDER BY album COLLATE NOCASE LIMIT 2000"
+            "SELECT t.*, g.album_key AS _album_key, g.track_count AS _track_count FROM (
+                 SELECT MIN(id) AS rep_id, {album_key} AS album_key, COUNT(*) AS track_count
+                 FROM music_tracks
+                 WHERE {where_sql}
+                 GROUP BY {album_key}
+                 ORDER BY album COLLATE NOCASE
+                 LIMIT 2000
+             ) g
+             JOIN music_tracks t ON t.id = g.rep_id AND t.available = 1
+             ORDER BY t.album COLLATE NOCASE"
         ))?;
-        let groups: Vec<(String, String, i64)> = gstmt
-            .query_map(rusqlite::params_from_iter(base_args.clone()), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .filter_map(Result::ok)
-            .collect();
-        drop(gstmt);
-
-        let mut albums = Vec::with_capacity(groups.len());
-        let mut tstmt = conn.prepare("SELECT * FROM music_tracks WHERE id = ?1 AND available = 1")?;
-        for (rep_id, akey, count) in groups {
-            if let Some(track) = tstmt.query_row(params![rep_id], map_music_track_row).optional()? {
-                let title = track
-                    .get("album")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("未知专辑")
-                    .to_string();
-                let artist_name = track
-                    .get("albumArtist")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| track.get("artist").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_string();
-                albums.push(json!({
-                    "key": akey,
-                    "title": title,
-                    "artist": artist_name,
-                    "track": track,
-                    "count": count
-                }));
-            }
+        let mut albums = Vec::new();
+        for row_res in gstmt.query_map(rusqlite::params_from_iter(base_args.clone()), |row| {
+            let akey: String = row.get("_album_key")?;
+            let count: i64 = row.get("_track_count")?;
+            let track = map_music_track_row(row)?;
+            Ok((akey, count, track))
+        })? {
+            let (akey, count, track) = row_res?;
+            let title = track
+                .get("album")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未知专辑")
+                .to_string();
+            let artist_name = track
+                .get("albumArtist")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| track.get("artist").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            albums.push(json!({
+                "key": akey,
+                "title": title,
+                "artist": artist_name,
+                "track": track,
+                "count": count
+            }));
         }
-        drop(tstmt);
+        drop(gstmt);
 
         let album_count: i64 = conn.query_row(
             &format!("SELECT COUNT(DISTINCT {album_key}) FROM music_tracks WHERE {where_sql}"),
@@ -2498,5 +2633,223 @@ impl AppDatabase {
             "albumCount": album_count,
             "next": next
         }))
+    }
+
+    // ─── Skip Memory (Intro / Outro cross-source persistence) ───────────────
+
+    pub fn get_skip_memory(&self, raw_title: &str) -> Result<Option<Value>, DbError> {
+        let key = skip_memory_key(raw_title);
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT title_key, display_title, intro_ms, outro_ms, enabled, updated_at FROM skip_memory WHERE title_key=?1",
+        )?;
+        let row = stmt
+            .query_row(params![key], |r| {
+                Ok(json!({
+                    "titleKey": r.get::<_, String>(0)?,
+                    "displayTitle": r.get::<_, String>(1)?,
+                    "introMs": r.get::<_, i64>(2)?,
+                    "outroMs": r.get::<_, i64>(3)?,
+                    "enabled": r.get::<_, i64>(4)? != 0,
+                    "updatedAt": r.get::<_, String>(5)?,
+                }))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_skip_memory(
+        &self,
+        raw_title: &str,
+        intro_ms: i64,
+        outro_ms: i64,
+        enabled: bool,
+    ) -> Result<Value, DbError> {
+        let key = skip_memory_key(raw_title);
+        if key.is_empty() {
+            return Err(DbError::Validation("片名不能为空".into()));
+        }
+        let display = normalize_media_title(raw_title);
+        let clean_intro = intro_ms.clamp(0, 15 * 60_000);
+        let clean_outro = outro_ms.clamp(0, 15 * 60_000);
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        if clean_intro == 0 && clean_outro == 0 {
+            conn.execute("DELETE FROM skip_memory WHERE title_key=?1", params![key])?;
+        } else {
+            conn.execute(
+                "INSERT INTO skip_memory(title_key, display_title, intro_ms, outro_ms, enabled, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(title_key) DO UPDATE SET
+                   display_title=excluded.display_title,
+                   intro_ms=excluded.intro_ms,
+                   outro_ms=excluded.outro_ms,
+                   enabled=excluded.enabled,
+                   updated_at=excluded.updated_at",
+                params![key, display, clean_intro, clean_outro, if enabled { 1 } else { 0 }, now],
+            )?;
+            conn.execute(
+                "DELETE FROM skip_memory WHERE title_key NOT IN (SELECT title_key FROM skip_memory ORDER BY updated_at DESC LIMIT 500)",
+                [],
+            )?;
+        }
+        Ok(json!({
+            "titleKey": key,
+            "displayTitle": display,
+            "introMs": clean_intro,
+            "outroMs": clean_outro,
+            "enabled": enabled,
+            "updatedAt": now,
+        }))
+    }
+
+    pub fn clear_skip_memory(&self, raw_title: &str) -> Result<bool, DbError> {
+        let key = skip_memory_key(raw_title);
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let n = conn.execute("DELETE FROM skip_memory WHERE title_key=?1", params![key])?;
+        Ok(n > 0)
+    }
+
+    // ─── Subtitle Bindings (Per-episode persistent external subtitles) ──────
+
+    pub fn get_subtitle_binding(&self, binding_key: &str) -> Result<Option<Value>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let mut stmt = conn.prepare(
+            "SELECT binding_key, file_path, file_name, source, updated_at FROM subtitle_bindings WHERE binding_key=?1",
+        )?;
+        let row = stmt
+            .query_row(params![binding_key], |r| {
+                Ok(json!({
+                    "bindingKey": r.get::<_, String>(0)?,
+                    "path": r.get::<_, String>(1)?,
+                    "name": r.get::<_, String>(2)?,
+                    "source": r.get::<_, String>(3)?,
+                    "updatedAt": r.get::<_, String>(4)?,
+                }))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_subtitle_binding(
+        &self,
+        binding_key: &str,
+        file_path: &str,
+        file_name: &str,
+        source: &str,
+    ) -> Result<(), DbError> {
+        let now = now_iso();
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        conn.execute(
+            "INSERT INTO subtitle_bindings(binding_key, file_path, file_name, source, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(binding_key) DO UPDATE SET
+               file_path=excluded.file_path,
+               file_name=excluded.file_name,
+               source=excluded.source,
+               updated_at=excluded.updated_at",
+            params![binding_key, file_path, file_name, source, now],
+        )?;
+        conn.execute(
+            "DELETE FROM subtitle_bindings WHERE binding_key NOT IN (SELECT binding_key FROM subtitle_bindings ORDER BY updated_at DESC LIMIT 500)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_subtitle_binding(&self, binding_key: &str) -> Result<bool, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::Lock)?;
+        let n = conn.execute(
+            "DELETE FROM subtitle_bindings WHERE binding_key=?1",
+            params![binding_key],
+        )?;
+        Ok(n > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_db_server_side_trust_derivation_and_live_id_guard() {
+        let dir = std::env::temp_dir().join(format!("fnd-db-sec-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = AppDatabase::open(&dir.join("test.db")).expect("open test db");
+
+        // Attempt to forge trust="A" on executable T3_JS and T3_JAR sources
+        let forged_js = json!({
+            "id": "evil-js",
+            "name": "Evil JS",
+            "kind": "T3_JS",
+            "endpoint": "https://example.com/spider.js",
+            "enabled": true,
+            "trust": "A"
+        });
+        let saved = db.save_source(&forged_js).expect("save_source");
+        assert_eq!(saved.get("trust").and_then(Value::as_str), Some("C"));
+
+        let forged_bulk = vec![
+            json!({
+                "id": "bulk-jar",
+                "name": "Bulk JAR",
+                "kind": "T3_JAR",
+                "endpoint": "csp_Demo",
+                "enabled": true,
+                "trust": "A"
+            }),
+            json!({
+                "id": "bulk-cms",
+                "name": "Bulk CMS",
+                "kind": "T1_JSON",
+                "endpoint": "https://example.com/api.php",
+                "enabled": true,
+                "trust": "C"
+            }),
+        ];
+        db.save_sources_bulk(&forged_bulk).expect("save_sources_bulk");
+        assert_eq!(
+            db.get_source("bulk-jar").unwrap().unwrap().get("trust").and_then(Value::as_str),
+            Some("C")
+        );
+        assert_eq!(
+            db.get_source("bulk-cms").unwrap().unwrap().get("trust").and_then(Value::as_str),
+            Some("A")
+        );
+
+        // Reject path-traversal live source id
+        let bad_live = json!({
+            "id": "../escape",
+            "name": "Bad Live",
+            "endpoint": "fnd-local://../escape"
+        });
+        assert!(db.save_live_source(&bad_live).is_err());
+
+        // Skip memory cross-source title normalization & persistence
+        assert_eq!(normalize_media_title("【4K原盘】庆余年 第二季 HDR10+"), "庆余年");
+        assert_eq!(skip_memory_key("庆余年 4K HDR"), skip_memory_key("【蓝光】庆余年 - 第2季"));
+        assert_eq!(extract_episode_number("第08集"), Some(8));
+        assert_eq!(extract_episode_number("S01E12"), Some(12));
+        db.save_skip_memory("【4K】庆余年", 90_000, 120_000, true).unwrap();
+        let mem = db.get_skip_memory("庆余年 蓝光版").unwrap().expect("cross-source skip hit");
+        assert_eq!(mem["introMs"], 90_000);
+        assert_eq!(mem["outroMs"], 120_000);
+        assert!(db.clear_skip_memory("庆余年").unwrap());
+        assert!(db.get_skip_memory("庆余年").unwrap().is_none());
+
+        // Subtitle bindings persistence
+        db.save_subtitle_binding("s1|v1|ep1", "C:\\tmp\\demo.srt", "demo.srt", "online").unwrap();
+        let sub = db.get_subtitle_binding("s1|v1|ep1").unwrap().expect("subtitle binding");
+        assert_eq!(sub["name"], "demo.srt");
+        assert!(db.clear_subtitle_binding("s1|v1|ep1").unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

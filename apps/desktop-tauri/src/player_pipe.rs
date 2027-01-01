@@ -1,10 +1,76 @@
-use crate::player_shm::{read_player_shm_snapshot, PlayerShmSnapshot};
+use crate::player_shm::{PlayerShmReader, PlayerShmSnapshot};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+struct KillOnCloseJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for KillOnCloseJob {}
+
+#[cfg(windows)]
+impl KillOnCloseJob {
+    fn create_and_assign(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_set = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok_set == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let proc_handle = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            if AssignProcessToJobObject(job, proc_handle) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct KillOnCloseJob;
+
+#[cfg(not(windows))]
+impl KillOnCloseJob {
+    fn create_and_assign(_child: &Child) -> Option<Self> {
+        None
+    }
+}
 
 pub struct PlayerHostBridge {
     exe_path: PathBuf,
@@ -13,6 +79,8 @@ pub struct PlayerHostBridge {
 
 struct PlayerProcessState {
     child: Option<Child>,
+    job: Option<KillOnCloseJob>,
+    shm_reader: Option<PlayerShmReader>,
     pipe_name: String,
     shm_name: String,
     parent_hwnd: Option<u64>,
@@ -24,6 +92,8 @@ impl PlayerHostBridge {
             exe_path,
             state: Mutex::new(PlayerProcessState {
                 child: None,
+                job: None,
+                shm_reader: None,
                 pipe_name: String::new(),
                 shm_name: String::new(),
                 parent_hwnd: None,
@@ -59,11 +129,18 @@ impl PlayerHostBridge {
     }
 
     pub fn shm_stats(&self) -> Option<PlayerShmSnapshot> {
-        let shm_name = self.state.lock().ok()?.shm_name.clone();
-        if shm_name.is_empty() {
+        let mut guard = self.state.lock().ok()?;
+        if guard.shm_name.is_empty() {
             return None;
         }
-        read_player_shm_snapshot(&shm_name)
+        let need_open = match &guard.shm_reader {
+            Some(reader) => !reader.matches_name(&guard.shm_name),
+            None => true,
+        };
+        if need_open {
+            guard.shm_reader = PlayerShmReader::open(&guard.shm_name);
+        }
+        guard.shm_reader.as_ref()?.read_snapshot()
     }
 
     fn ensure_started_locked(&self, guard: &mut PlayerProcessState) -> Result<String, String> {
@@ -72,6 +149,8 @@ impl PlayerHostBridge {
                 return Ok(guard.pipe_name.clone());
             }
         }
+        guard.shm_reader = None;
+        guard.job = None;
         if !self.exe_path.is_file() {
             return Err(format!("player-host.exe not found at {:?}", self.exe_path));
         }
@@ -102,7 +181,9 @@ impl PlayerHostBridge {
         let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn player-host.exe: {e}"))?;
+        let job = KillOnCloseJob::create_and_assign(&child);
         guard.child = Some(child);
+        guard.job = job;
         guard.pipe_name = pipe_name.clone();
         guard.shm_name = shm_name;
 
@@ -113,6 +194,8 @@ impl PlayerHostBridge {
             if let Some(ch) = guard.child.as_mut() {
                 if let Ok(Some(status)) = ch.try_wait() {
                     guard.child = None;
+                    guard.job = None;
+                    guard.shm_reader = None;
                     guard.pipe_name.clear();
                     guard.shm_name.clear();
                     return Err(format!("player-host.exe exited early with {status}"));
@@ -181,9 +264,25 @@ impl PlayerHostBridge {
 
     pub fn shutdown(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            if let Some(mut child) = guard.child.take() {
-                let _ = child.kill();
+            let pipe_name = guard.pipe_name.clone();
+            if !pipe_name.is_empty() {
+                let _ = Self::raw_rpc_on_pipe(&pipe_name, "player.shutdown", json!({}));
             }
+            if let Some(mut child) = guard.child.take() {
+                let deadline = Instant::now() + Duration::from_millis(400);
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            guard.shm_reader = None;
+            guard.job = None;
             guard.pipe_name.clear();
             guard.shm_name.clear();
         }

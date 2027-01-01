@@ -1,11 +1,17 @@
 use serde_json::{json, Value};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+
+pub const MANAGED_MARKER_FILE: &str = ".fnd-managed-sdk.json";
+const MAX_ZIP_ENTRIES: usize = 50_000;
+const MAX_ZIP_EXTRACT_BYTES: u64 = 6 * 1024 * 1024 * 1024; // 6 GiB hard cap (Android 15 system.img ~4 GiB)
 
 #[derive(Clone, Copy, Debug)]
 pub struct SdkComponentSpec {
@@ -14,6 +20,10 @@ pub struct SdkComponentSpec {
     pub rel_url: &'static str,
     pub archive_name: &'static str,
     pub expected_bytes: u64,
+    /// Official Android SDK Repository SHA-1 checksum (verified on disk before extraction).
+    pub expected_sha1: Option<&'static str>,
+    /// Optional SHA-256 checksum (verified when pinned).
+    pub expected_sha256: Option<&'static str>,
     /// Relative extraction subdirectory inside `install_dir` (empty string means `install_dir` itself).
     pub extract_subdir: &'static str,
     /// Relative sentinel file inside `install_dir` proving this component is already extracted.
@@ -27,6 +37,8 @@ pub const SDK_COMPONENTS: [SdkComponentSpec; 3] = [
         rel_url: "platform-tools_r37.0.4-win.zip",
         archive_name: "platform-tools_r37.0.4-win.zip",
         expected_bytes: 8_186_951,
+        expected_sha1: Some("1f41bf0a29e264e62226a9800c7e5b7c0f2b39e8"),
+        expected_sha256: None,
         extract_subdir: "",
         sentinel_rel: "platform-tools\\adb.exe",
     },
@@ -36,6 +48,8 @@ pub const SDK_COMPONENTS: [SdkComponentSpec; 3] = [
         rel_url: "emulator-windows_x64-15507667.zip",
         archive_name: "emulator-windows_x64-15507667.zip",
         expected_bytes: 418_510_366,
+        expected_sha1: None,
+        expected_sha256: None,
         extract_subdir: "",
         sentinel_rel: "emulator\\emulator.exe",
     },
@@ -45,10 +59,38 @@ pub const SDK_COMPONENTS: [SdkComponentSpec; 3] = [
         rel_url: "sys-img/google_apis/x86_64-35_r09.zip",
         archive_name: "x86_64-35_r09.zip",
         expected_bytes: 1_738_815_903,
+        expected_sha1: Some("0103e6dab21290c4b9d16550a3ce99476f884eef"),
+        expected_sha256: None,
         extract_subdir: "system-images\\android-35\\google_apis",
         sentinel_rel: "system-images\\android-35\\google_apis\\x86_64\\system.img",
     },
 ];
+
+pub fn write_managed_marker(install_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(install_dir).map_err(|e| format!("创建托管目录失败：{e}"))?;
+    let marker = install_dir.join(MANAGED_MARKER_FILE);
+    let body = json!({
+        "managedBy": "free-new-desk",
+        "version": env!("CARGO_PKG_VERSION"),
+        "updatedAt": chrono::Utc::now().to_rfc3339()
+    });
+    fs::write(&marker, body.to_string()).map_err(|e| format!("写入托管目录标记失败：{e}"))
+}
+
+fn is_allowed_sdk_download_url(u: &url::Url) -> bool {
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "mirrors.cloud.tencent.com"
+        || host == "dl.google.com"
+        || host == "dl-ssl.google.com"
+        || host.ends_with(".gvt1.com")
+        || host.ends_with(".googleusercontent.com")
+        || host.ends_with(".myqcloud.com")
+}
 
 #[derive(Clone, Copy)]
 struct MirrorSource {
@@ -223,6 +265,7 @@ impl LocalAndroidInstaller {
             self.running_flag.store(false, Ordering::SeqCst);
             format!("无法创建安装目录 {}：{e}", install_dir.display())
         })?;
+        let _ = write_managed_marker(&install_dir);
 
         self.pause_flag.store(false, Ordering::SeqCst);
         self.cancel_flag.store(false, Ordering::SeqCst);
@@ -342,8 +385,18 @@ fn inspect_components_on_disk(install_dir: &Path) -> Vec<ComponentProgress> {
 }
 
 fn build_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("SDK 下载重定向次数过多");
+        }
+        if !is_allowed_sdk_download_url(attempt.url()) {
+            return attempt.error("安全保护：SDK 下载重定向目标不在官方 HTTPS 域名白名单内");
+        }
+        attempt.follow()
+    });
     let mut b = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .redirect(policy)
         .user_agent(concat!("Free-New-Desk/", env!("CARGO_PKG_VERSION")));
     if no_proxy {
         b = b.no_proxy();
@@ -352,10 +405,11 @@ fn build_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
 }
 
 async fn pick_fastest_mirror_order() -> Vec<MirrorSource> {
-    // Race the two direct China mirrors on HEAD of platform-tools (tiny, 8MB)
-    let mut direct_scored: Vec<(u128, MirrorSource)> = Vec::new();
-    for m in MIRRORS.iter().filter(|m| m.no_proxy) {
-        if let Ok(client) = build_http_client(true) {
+    // Race all direct China mirrors concurrently on HEAD of platform-tools (tiny, 8MB).
+    let mut join_set = tokio::task::JoinSet::new();
+    for m in MIRRORS.iter().copied().filter(|m| m.no_proxy) {
+        join_set.spawn(async move {
+            let client = build_http_client(true).ok()?;
             let probe_url = format!("{}/{}", m.base_url, SDK_COMPONENTS[0].rel_url);
             let t0 = Instant::now();
             let ok = tokio::time::timeout(Duration::from_secs(4), client.head(&probe_url).send())
@@ -365,8 +419,16 @@ async fn pick_fastest_mirror_order() -> Vec<MirrorSource> {
                 .map(|resp| resp.status().is_success())
                 .unwrap_or(false);
             if ok {
-                direct_scored.push((t0.elapsed().as_millis(), *m));
+                Some((t0.elapsed().as_millis(), m))
+            } else {
+                None
             }
+        });
+    }
+    let mut direct_scored: Vec<(u128, MirrorSource)> = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(hit)) = res {
+            direct_scored.push(hit);
         }
     }
     direct_scored.sort_by_key(|(ms, _)| *ms);
@@ -378,6 +440,49 @@ async fn pick_fastest_mirror_order() -> Vec<MirrorSource> {
         }
     }
     ordered
+}
+
+fn verify_component_integrity(part_path: &Path, spec: &SdkComponentSpec) -> Result<(), String> {
+    let meta = fs::metadata(part_path).map_err(|e| format!("读取下载文件元数据失败：{e}"))?;
+    if spec.expected_bytes > 0 && meta.len() != spec.expected_bytes {
+        return Err(format!(
+            "安装包体积校验不匹配（预期 {} 字节，实际 {} 字节）",
+            spec.expected_bytes,
+            meta.len()
+        ));
+    }
+    if spec.expected_sha1.is_none() && spec.expected_sha256.is_none() {
+        return Ok(());
+    }
+    let mut file = File::open(part_path).map_err(|e| format!("打开下载文件校验失败：{e}"))?;
+    let mut sha1_hasher = Sha1::new();
+    let mut sha256_hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读取下载文件校验失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        if spec.expected_sha1.is_some() {
+            sha1_hasher.update(&buf[..n]);
+        }
+        if spec.expected_sha256.is_some() {
+            sha256_hasher.update(&buf[..n]);
+        }
+    }
+    if let Some(expected) = spec.expected_sha1 {
+        let actual = format!("{:x}", sha1_hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!("安装包 SHA-1 校验失败（可能损坏或被篡改，实际 {actual}）"));
+        }
+    }
+    if let Some(expected) = spec.expected_sha256 {
+        let actual = format!("{:x}", sha256_hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!("安装包 SHA-256 校验失败（可能损坏或被篡改，实际 {actual}）"));
+        }
+    }
+    Ok(())
 }
 
 async fn run_install_pipeline(
@@ -484,7 +589,13 @@ async fn run_install_pipeline(
         let part_clone = part_path.clone();
         let sentinel_path = install_dir.join(spec.sentinel_rel);
         let is_sys_img = spec.id == "system-image";
+        let spec_copy = *spec;
         let extract_res = tokio::task::spawn_blocking(move || {
+            if let Err(err) = verify_component_integrity(&part_clone, &spec_copy) {
+                let _ = fs::remove_file(&part_clone);
+                let _ = fs::remove_file(part_clone.with_extension("meta"));
+                return Err(err);
+            }
             extract_zip_safely(&part_clone, &target_dir)?;
             if is_sys_img {
                 let props = target_dir.join("x86_64").join("source.properties");
@@ -502,6 +613,7 @@ async fn run_install_pipeline(
                 ));
             }
             let _ = fs::remove_file(&part_clone);
+            let _ = fs::remove_file(part_clone.with_extension("meta"));
             Ok::<(), String>(())
         })
         .await
@@ -537,19 +649,48 @@ async fn download_with_resume(
 ) -> Result<(), InstallAbort> {
     let client = build_http_client(mirror.no_proxy).map_err(InstallAbort::Failed)?;
     let url = format!("{}/{}", mirror.base_url, spec.rel_url);
+    let parsed_url = url::Url::parse(&url).map_err(|e| InstallAbort::Failed(format!("无效的下载地址：{e}")))?;
+    if !is_allowed_sdk_download_url(&parsed_url) {
+        return Err(InstallAbort::Failed("下载镜像地址不在官方 HTTPS 白名单内".into()));
+    }
+
+    let meta_path = part_path.with_extension("meta");
+    let prev_meta: Option<Value> = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let prev_mirror = prev_meta
+        .as_ref()
+        .and_then(|v| v.get("mirror"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let prev_if_range = prev_meta
+        .as_ref()
+        .and_then(|v| v.get("etag").or_else(|| v.get("lastModified")))
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     let mut existing_len = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    // Reset partial file whenever switching mirror source so cross-mirror byte splicing never happens.
+    if existing_len > 0 && !prev_mirror.is_empty() && prev_mirror != mirror.base_url {
+        let _ = fs::remove_file(part_path);
+        let _ = fs::remove_file(&meta_path);
+        existing_len = 0;
+    }
     if existing_len == spec.expected_bytes && spec.expected_bytes > 0 {
         return Ok(());
     }
     if existing_len > spec.expected_bytes {
         let _ = fs::remove_file(part_path);
+        let _ = fs::remove_file(&meta_path);
         existing_len = 0;
     }
 
     let mut req = client.get(&url);
     if existing_len > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+        if let Some(ref validator) = prev_if_range {
+            req = req.header(reqwest::header::IF_RANGE, validator);
+        }
     }
 
     let mut resp = req
@@ -560,11 +701,32 @@ async fn download_with_resume(
     let status = resp.status();
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         let _ = fs::remove_file(part_path);
+        let _ = fs::remove_file(&meta_path);
         return Err(InstallAbort::Failed("断点区间失效，正在重新拉取".into()));
     }
     if !status.is_success() {
         return Err(InstallAbort::Failed(format!("HTTP {status}")));
     }
+
+    let resp_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp_last_mod = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let _ = fs::write(
+        &meta_path,
+        json!({
+            "mirror": mirror.base_url,
+            "etag": resp_etag,
+            "lastModified": resp_last_mod
+        })
+        .to_string(),
+    );
 
     let append = existing_len > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
     if !append {
@@ -663,12 +825,43 @@ async fn download_with_resume(
     Ok(())
 }
 
+fn is_safe_windows_rel_path(rel: &Path) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_string_lossy();
+                if s.is_empty() || s.contains(':') || s.contains('\0') {
+                    return false;
+                }
+                let stem = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+                if RESERVED.contains(&stem.as_str()) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub fn extract_zip_safely(zip_path: &Path, target_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(target_dir).map_err(|e| format!("创建解压目录失败：{e}"))?;
     let file = File::open(zip_path).map_err(|e| format!("打开压缩包失败：{e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("读取压缩包索引失败（可能文件已损坏）：{e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "安全保护：压缩包条目数超出上限（{} > {}）",
+            archive.len(),
+            MAX_ZIP_ENTRIES
+        ));
+    }
 
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -676,6 +869,15 @@ pub fn extract_zip_safely(zip_path: &Path, target_dir: &Path) -> Result<(), Stri
         let Some(rel_path) = entry.enclosed_name().map(PathBuf::from) else {
             return Err(format!("检测到不安全的压缩包路径越界条目：{}", entry.name()));
         };
+        if !is_safe_windows_rel_path(&rel_path) {
+            return Err(format!("检测到不安全的压缩包保留名/ADS 路径：{}", entry.name()));
+        }
+        // Reject symlinks embedded in ZIP archives (Unix mode 0o120000)
+        if let Some(mode) = entry.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                return Err(format!("安全保护：拒绝解压压缩包内符号链接 {}", entry.name()));
+            }
+        }
         let out_path = target_dir.join(rel_path);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| format!("创建目录失败：{e}"))?;
@@ -683,18 +885,35 @@ pub fn extract_zip_safely(zip_path: &Path, target_dir: &Path) -> Result<(), Stri
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败：{e}"))?;
             }
+            let remaining = MAX_ZIP_EXTRACT_BYTES.saturating_sub(total_written);
+            if remaining == 0 {
+                return Err("安全保护：压缩包解压总大小超出 6 GiB 限额".into());
+            }
             let mut out_file =
                 File::create(&out_path).map_err(|e| format!("创建文件 {} 失败：{e}", out_path.display()))?;
-            io::copy(&mut entry, &mut out_file)
+            let mut limited = (&mut entry).take(remaining.saturating_add(1));
+            let written = io::copy(&mut limited, &mut out_file)
                 .map_err(|e| format!("解压文件 {} 失败：{e}", out_path.display()))?;
+            total_written = total_written.saturating_add(written);
+            if total_written > MAX_ZIP_EXTRACT_BYTES {
+                let _ = fs::remove_file(&out_path);
+                return Err("安全保护：压缩包解压总大小超出 6 GiB 限额（疑似 Zip Bomb）".into());
+            }
         }
     }
     Ok(())
 }
 
 /// Validates that a candidate directory is strictly a safe app-managed storage directory
-/// (never a drive root, never system folders, never a user's external Android Studio SDK).
+/// (never a drive root, never system folders, never a symlink/junction, never a user's external Android Studio SDK).
 pub fn is_safe_managed_cleanup_dir(path: &Path, expected_managed_dir: &Path) -> bool {
+    if path.components().any(|c| matches!(c, Component::ParentDir))
+        || expected_managed_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
     let norm = |p: &Path| {
         p.to_string_lossy()
             .replace('/', "\\")
@@ -714,15 +933,36 @@ pub fn is_safe_managed_cleanup_dir(path: &Path, expected_managed_dir: &Path) -> 
     if depth < 2 {
         return false;
     }
-    // Never delete standard external Android Studio SDK directories
+    if a.contains(r"\windows") && depth <= 3 {
+        return false;
+    }
+    // Never delete standard external Android Studio SDK directories or OS roots
     let forbidden_suffixes = [
         r"\appdata\local\android\sdk",
         r"\program files\android\androidsdk",
         r"\android\sdk",
+        r"\program files",
+        r"\program files (x86)",
+        r"\windows",
+        r"\users",
     ];
     for suf in forbidden_suffixes {
         if a.ends_with(suf) {
             return false;
+        }
+    }
+    // Reject symlinks / NTFS junctions so cleanup can never traverse outside managed folder
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return false;
+            }
         }
     }
     true
@@ -814,5 +1054,14 @@ mod tests {
         assert_eq!(comps[2].status, "pending");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_zip_safe_extract_rejects_reserved_names_ads_and_traversal() {
+        assert!(!is_safe_windows_rel_path(Path::new("platform-tools/CON.txt")));
+        assert!(!is_safe_windows_rel_path(Path::new("NUL")));
+        assert!(!is_safe_windows_rel_path(Path::new("dir/file.txt:hidden")));
+        assert!(!is_safe_windows_rel_path(Path::new("../escape.dll")));
+        assert!(is_safe_windows_rel_path(Path::new("platform-tools/adb.exe")));
     }
 }

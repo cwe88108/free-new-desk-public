@@ -568,6 +568,26 @@ pub fn normalize_spider_play(raw_text: &str) -> Result<Value, String> {
             out.insert("subtitles".into(), Value::Array(mapped));
         }
     }
+    if let Some(dm_str) = parsed
+        .get("danmaku")
+        .or_else(|| parsed.get("danmakuUrl"))
+        .or_else(|| parsed.get("danmu"))
+        .and_then(|v| {
+            v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
+                v.as_array().and_then(|arr| {
+                    arr.iter().find_map(|item| {
+                        item.as_str()
+                            .or_else(|| item.get("url").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                })
+            })
+        })
+    {
+        out.insert("danmakuUrl".into(), Value::String(dm_str));
+    }
     if let Some(drm) = parsed.get("drm").filter(|v| v.is_object() && !val_str(v.get("type")).is_empty()) {
         out.insert("drm".into(), drm.clone());
     }
@@ -724,6 +744,22 @@ fn parse_cms_xml_detail(xml: &str, ids: &[String]) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+fn html_tag_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("html tag regex"))
+}
+
+fn compile_limited_regex(pattern: &str) -> Option<Regex> {
+    if pattern.trim().is_empty() || pattern.len() > 2048 {
+        return None;
+    }
+    regex::RegexBuilder::new(&format!("(?is){pattern}"))
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .ok()
+}
+
 fn cms_pagination_json(payload: &Value, page: u32, item_count: usize) -> (i64, Option<i64>, bool) {
     let page_i = page as i64;
     let declared_pages = val_i64(payload.get("pagecount"), 0).max(0);
@@ -737,17 +773,21 @@ fn cms_pagination_json(payload: &Value, page: u32, item_count: usize) -> (i64, O
         0,
     )
     .max(0);
+    if item_count == 0 {
+        let total_pages = page_i.max(declared_pages);
+        return (total_pages, if total > 0 { Some(total) } else { None }, false);
+    }
     let eff_limit = if declared_limit > 0 {
         declared_limit
-    } else if item_count > 0 {
-        item_count as i64
     } else {
-        20
+        item_count as i64
     };
     let inferred = if total > 0 && eff_limit > 0 { (total + eff_limit - 1) / eff_limit } else { 0 };
     let total_pages = page_i.max(declared_pages).max(inferred);
-    let has_meta = declared_pages > 0 || total > 0 || declared_limit > 0;
-    let has_more = page_i < total_pages || (!has_meta && item_count >= 20);
+    let has_page_or_total = declared_pages > 0 || total > 0;
+    let has_more = page_i < total_pages
+        || (!has_page_or_total && declared_limit > 0 && (item_count as i64) >= declared_limit)
+        || (!has_page_or_total && declared_limit == 0 && item_count >= 20);
     let final_pages = if has_more && total_pages == page_i { page_i + 1 } else { total_pages };
     (final_pages, if total > 0 { Some(total) } else { None }, has_more)
 }
@@ -781,17 +821,21 @@ fn cms_pagination_xml(xml: &str, page: u32, item_count: usize) -> (i64, Option<i
                 .max(0);
         }
     }
+    if item_count == 0 {
+        let total_pages = page_i.max(declared_pages);
+        return (total_pages, if total > 0 { Some(total) } else { None }, false);
+    }
     let eff_limit = if declared_limit > 0 {
         declared_limit
-    } else if item_count > 0 {
-        item_count as i64
     } else {
-        20
+        item_count as i64
     };
     let inferred = if total > 0 && eff_limit > 0 { (total + eff_limit - 1) / eff_limit } else { 0 };
     let total_pages = page_i.max(declared_pages).max(inferred);
-    let has_meta = declared_pages > 0 || total > 0 || declared_limit > 0;
-    let has_more = page_i < total_pages || (!has_meta && item_count >= 20);
+    let has_page_or_total = declared_pages > 0 || total > 0;
+    let has_more = page_i < total_pages
+        || (!has_page_or_total && declared_limit > 0 && (item_count as i64) >= declared_limit)
+        || (!has_page_or_total && declared_limit == 0 && item_count >= 20);
     let final_pages = if has_more && total_pages == page_i { page_i + 1 } else { total_pages };
     (final_pages, if total > 0 { Some(total) } else { None }, has_more)
 }
@@ -845,6 +889,7 @@ impl NativeVodService {
     }
 
     async fn http_get_text(&self, source: &Value, url: &str, timeout_ms: u64) -> Result<String, String> {
+        crate::ssrf_proxy::validate_outbound_url(url, true, None)?;
         let mut req = self
             .http
             .get(url)
@@ -866,17 +911,14 @@ impl NativeVodService {
         if !resp.status().is_success() {
             return Err(format!("[SOURCE_HTTP_{}] 来源返回 HTTP {}", resp.status().as_u16(), resp.status().as_u16()));
         }
-        let bytes = resp
-            .bytes()
+        let bytes = crate::ssrf_proxy::read_response_capped(resp, MAX_VOD_RESPONSE_BYTES)
             .await
             .map_err(|e| format!("[SOURCE_NETWORK_ERROR] 读取响应失败: {e}"))?;
-        if bytes.len() > MAX_VOD_RESPONSE_BYTES {
-            return Err("来源响应超过 16 MiB 安全限制".into());
-        }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     async fn http_post_json(&self, source: &Value, url: &str, body: &Value, timeout_ms: u64) -> Result<Value, String> {
+        crate::ssrf_proxy::validate_outbound_url(url, true, None)?;
         let mut req = self
             .http
             .post(url)
@@ -899,10 +941,9 @@ impl NativeVodService {
         if !resp.status().is_success() {
             return Err(format!("[SOURCE_HTTP_{}] 来源返回 HTTP {}", resp.status().as_u16(), resp.status().as_u16()));
         }
-        let bytes = resp.bytes().await.map_err(|e| format!("[SOURCE_NETWORK_ERROR] {e}"))?;
-        if bytes.len() > MAX_VOD_RESPONSE_BYTES {
-            return Err("来源响应超过 16 MiB 安全限制".into());
-        }
+        let bytes = crate::ssrf_proxy::read_response_capped(resp, MAX_VOD_RESPONSE_BYTES)
+            .await
+            .map_err(|e| format!("[SOURCE_NETWORK_ERROR] {e}"))?;
         serde_json::from_slice(&bytes).map_err(|e| format!("解析来源 JSON 失败: {e}"))
     }
 
@@ -1434,7 +1475,7 @@ impl NativeVodService {
                     if let Some(h) = normalized.get("headers").filter(|v| v.is_object()) {
                         cand.insert("headers".into(), h.clone());
                     }
-                    Ok(json!({
+                    let mut out = json!({
                         "schemaVersion": 2,
                         "sourceId": sid,
                         "configRevision": rev,
@@ -1442,8 +1483,15 @@ impl NativeVodService {
                         "rawHints": { "flag": flag },
                         "resolutionIntent": if requires_parser { "parser" } else { "direct" },
                         "candidates": [Value::Object(cand)],
-                        "drmStatus": "none"
-                    }))
+                        "drmStatus": if normalized.get("drm").is_some() { "declared-unsupported" } else { "none" }
+                    });
+                    if let Some(subs) = normalized.get("subtitles").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                        out["subtitles"] = subs.clone();
+                    }
+                    if let Some(dm) = normalized.get("danmakuUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        out["danmakuUrl"] = Value::String(dm.to_string());
+                    }
+                    Ok(out)
                 }
             }
             "T4_EXT" => {
@@ -1472,7 +1520,7 @@ impl NativeVodService {
                 if let Some(h) = normalized.get("headers").filter(|v| v.is_object()) {
                     cand.insert("headers".into(), h.clone());
                 }
-                Ok(json!({
+                let mut out = json!({
                     "schemaVersion": 2,
                     "sourceId": sid,
                     "configRevision": rev,
@@ -1480,8 +1528,15 @@ impl NativeVodService {
                     "rawHints": { "flag": flag },
                     "resolutionIntent": if requires_parser { "parser" } else { "direct" },
                     "candidates": [Value::Object(cand)],
-                    "drmStatus": "none"
-                }))
+                    "drmStatus": if normalized.get("drm").is_some() { "declared-unsupported" } else { "none" }
+                });
+                if let Some(subs) = normalized.get("subtitles").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                    out["subtitles"] = subs.clone();
+                }
+                if let Some(dm) = normalized.get("danmakuUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    out["danmakuUrl"] = Value::String(dm.to_string());
+                }
+                Ok(out)
             }
             "T1_JSON" | "T0_XML" | "DRIVE_ALIST" | "T3_XYQ" | "T3_XBPQ" => {
                 let resolved_target = if matches!(kind, "T3_XYQ" | "T3_XBPQ") {
@@ -1546,7 +1601,7 @@ impl NativeVodService {
                 if let Some(h) = normalized.get("headers").filter(|v| v.is_object()) {
                     cand.insert("headers".into(), h.clone());
                 }
-                Ok(json!({
+                let mut out = json!({
                     "schemaVersion": 2,
                     "sourceId": sid,
                     "configRevision": rev,
@@ -1554,8 +1609,15 @@ impl NativeVodService {
                     "rawHints": { "flag": flag },
                     "resolutionIntent": if requires_parser { "parser" } else { "direct" },
                     "candidates": [Value::Object(cand)],
-                    "drmStatus": "none"
-                }))
+                    "drmStatus": if normalized.get("drm").is_some() { "declared-unsupported" } else { "none" }
+                });
+                if let Some(subs) = normalized.get("subtitles").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                    out["subtitles"] = subs.clone();
+                }
+                if let Some(dm) = normalized.get("danmakuUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    out["danmakuUrl"] = Value::String(dm.to_string());
+                }
+                Ok(out)
             }
             _ => Err(format!("Unsupported native kind: {kind}")),
         }
@@ -1600,22 +1662,36 @@ impl NativeVodService {
                     } else {
                         format!("{tpl}{encoded}")
                     };
-                    if let Ok(resp) = self
-                        .http
-                        .get(&parser_ep)
-                        .header("User-Agent", BROWSER_UA)
-                        .timeout(Duration::from_secs(10))
-                        .send()
-                        .await
-                    {
-                        if resp.status().is_success() {
-                            if let Ok(pjson) = resp.json::<Value>().await {
-                                if let Some(u) = pjson.get("url").and_then(Value::as_str).map(str::trim) {
-                                    if u.to_ascii_lowercase().starts_with("http://") || u.to_ascii_lowercase().starts_with("https://") {
-                                        final_url = u.to_string();
-                                        if let Some(extra) = pjson.get("header").or_else(|| pjson.get("headers")).and_then(Value::as_object) {
-                                            for (k, v) in extra {
-                                                final_headers.insert(k.clone(), v.clone());
+                    if crate::ssrf_proxy::validate_outbound_url(&parser_ep, true, None).is_ok() {
+                        if let Ok(resp) = self
+                            .http
+                            .get(&parser_ep)
+                            .header("User-Agent", BROWSER_UA)
+                            .timeout(Duration::from_secs(10))
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(bytes) = crate::ssrf_proxy::read_response_capped(resp, 2 * 1024 * 1024).await {
+                                    if let Ok(pjson) = serde_json::from_slice::<Value>(&bytes) {
+                                        if let Some(u) = pjson.get("url").and_then(Value::as_str).map(str::trim) {
+                                            if u.to_ascii_lowercase().starts_with("http://") || u.to_ascii_lowercase().starts_with("https://") {
+                                                final_url = u.to_string();
+                                                if let Some(extra) = pjson.get("header").or_else(|| pjson.get("headers")).and_then(Value::as_object) {
+                                                    for (k, v) in extra {
+                                                        if let Some(sv) = v.as_str() {
+                                                            let kl = k.to_ascii_lowercase();
+                                                            if !k.contains('\r')
+                                                                && !k.contains('\n')
+                                                                && !sv.contains('\r')
+                                                                && !sv.contains('\n')
+                                                                && !matches!(kl.as_str(), "host" | "content-length" | "transfer-encoding" | "connection")
+                                                            {
+                                                                final_headers.insert(k.clone(), Value::String(sv.to_string()));
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1661,6 +1737,9 @@ impl NativeVodService {
             "subtitles".into(),
             desc.get("subtitles").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
         );
+        if let Some(dm) = desc.get("danmakuUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            out.insert("danmakuUrl".into(), Value::String(dm.to_string()));
+        }
         out.insert(
             "sourceName".into(),
             Value::String(
@@ -2038,8 +2117,8 @@ impl NativeVodService {
 
     async fn douban_detail(&self, ids: &[String]) -> Result<Value, String> {
         let id = ids.first().map(String::as_str).unwrap_or("").trim();
-        if id.is_empty() {
-            return Err("豆瓣详情缺少条目 id".into());
+        if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("豆瓣详情缺少有效数字条目 id".into());
         }
         let data = self
             .douban_json_fallback(&[
@@ -2225,19 +2304,6 @@ impl NativeVodService {
         Some(cur)
     }
 
-    fn regex_capture(haystack: &str, pattern: &str) -> String {
-        if pattern.is_empty() {
-            return String::new();
-        }
-        let Ok(re) = Regex::new(&format!("(?is){pattern}")) else {
-            return String::new();
-        };
-        re.captures(haystack)
-            .and_then(|c| c.get(1).or_else(|| c.get(0)))
-            .map(|m| m.as_str().trim().to_string())
-            .unwrap_or_default()
-    }
-
     async fn rule_cards(&self, source: &Value, url: &str, spec: &RuleSpec, timeout_ms: u64) -> Result<Vec<Value>, String> {
         let text = self.http_get_text(source, url, timeout_ms).await?;
         if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
@@ -2293,19 +2359,32 @@ impl NativeVodService {
         if spec.item_regex.is_empty() {
             return Ok(Vec::new());
         }
-        let Ok(item_re) = Regex::new(&format!("(?is){}", spec.item_regex)) else {
+        let Some(item_re) = compile_limited_regex(&spec.item_regex) else {
             return Ok(Vec::new());
+        };
+        let id_re = compile_limited_regex(&spec.id_regex);
+        let name_re = compile_limited_regex(&spec.name_regex);
+        let pic_re = compile_limited_regex(&spec.pic_regex);
+        let remark_re = compile_limited_regex(&spec.remark_regex);
+        let capture_with = |re: Option<&Regex>, haystack: &str| -> String {
+            re.and_then(|r| r.captures(haystack))
+                .and_then(|c| c.get(1).or_else(|| c.get(0)))
+                .map(|m| m.as_str().trim().to_string())
+                .unwrap_or_default()
         };
         let mut cards = Vec::new();
         for cap in item_re.captures_iter(&text) {
+            if cards.len() >= 500 {
+                break;
+            }
             let block = cap.get(1).or_else(|| cap.get(0)).map(|m| m.as_str()).unwrap_or("");
-            let id = Self::regex_capture(block, &spec.id_regex);
-            let name = Self::regex_capture(block, &spec.name_regex);
+            let id = capture_with(id_re.as_ref(), block);
+            let name = capture_with(name_re.as_ref(), block);
             if id.is_empty() || name.is_empty() {
                 continue;
             }
-            let poster = Self::regex_capture(block, &spec.pic_regex);
-            let remark = Self::regex_capture(block, &spec.remark_regex);
+            let poster = capture_with(pic_re.as_ref(), block);
+            let remark = capture_with(remark_re.as_ref(), block);
             let mut o = Map::new();
             o.insert("id".into(), Value::String(id));
             o.insert("name".into(), Value::String(name));
@@ -2329,11 +2408,12 @@ impl NativeVodService {
         let spec = Self::parse_rule_spec(source);
         let tpl = if !spec.category.is_empty() { &spec.category } else { &spec.home };
         let mut out = if tpl.is_empty() { ep.to_string() } else { tpl.to_string() };
+        let enc_cid: String = url::form_urlencoded::byte_serialize(category_id.as_bytes()).collect();
         out = out
-            .replace("{categoryId}", category_id)
-            .replace("[categoryId]", category_id)
-            .replace("{tid}", category_id)
-            .replace("[tid]", category_id)
+            .replace("{categoryId}", &enc_cid)
+            .replace("[categoryId]", &enc_cid)
+            .replace("{tid}", &enc_cid)
+            .replace("[tid]", &enc_cid)
             .replace("{page}", &page.to_string())
             .replace("[page]", &page.to_string());
         if let Some(obj) = filters.as_object() {
@@ -2383,9 +2463,7 @@ impl NativeVodService {
                 return Ok(json_detail(first));
             }
         }
-        let stripped = Regex::new(r"<[^>]+>")
-            .map(|re| re.replace_all(&text, " ").into_owned())
-            .unwrap_or(text);
+        let stripped = html_tag_strip_re().replace_all(&text, " ").into_owned();
         let desc: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1200).collect();
         let play_id = if spec.play.is_empty() {
             id.to_string()

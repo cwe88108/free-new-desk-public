@@ -48,7 +48,7 @@ function Invoke-PlayerHostRequest([hashtable]$Request, [int]$Timeout = 10000) {
   }
 }
 
-$process = Start-Process -FilePath $exe -ArgumentList @('--pipe', $pipe, '--test-audio-output', 'null') -PassThru -WindowStyle Hidden
+$process = Start-Process -FilePath $exe -ArgumentList @('--pipe', $pipe, '--parent-pid', "$PID", '--test-audio-output', 'null') -PassThru -WindowStyle Hidden
 try {
   $ping = Invoke-PlayerHostRequest @{ id = 'ci-ping'; method = 'player.ping'; params = @{} }
   if ($ping -notmatch '"ok":true') { throw "PlayerHost ping failed: $ping" }

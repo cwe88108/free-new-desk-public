@@ -544,18 +544,48 @@ fn select_fragments(html: &str, parse: &str, first: bool) -> (Vec<String>, Vec<S
     let mut current_htmls: Vec<String> = vec![html.to_string()];
     let mut last_excludes: Vec<Selector> = Vec::new();
     for raw in segments {
-        let (base, eq_idx) = if let Some(cap) = eq_suffix_re().captures(&raw) {
+        let mut working = raw.trim().to_string();
+        let mut contains_filter: Option<String> = None;
+        if let Some(pos) = working.find(":contains(") {
+            if let Some(end_rel) = working[pos + 10..].find(')') {
+                let inner = working[pos + 10..pos + 10 + end_rel]
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .to_string();
+                contains_filter = Some(inner);
+                working = format!("{}{}", &working[..pos], &working[pos + 10 + end_rel + 1..])
+                    .trim()
+                    .to_string();
+            }
+        }
+        let mut eq_idx: Option<isize> = None;
+        if let Some(stripped) = working.strip_suffix(":first") {
+            working = stripped.trim().to_string();
+            eq_idx = Some(0);
+        } else if let Some(stripped) = working.strip_suffix(":last") {
+            working = stripped.trim().to_string();
+            eq_idx = Some(-1);
+        }
+        let (base, parsed_eq) = if let Some(cap) = eq_suffix_re().captures(&working) {
             let b = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
             let n = cap.get(2).and_then(|m| m.as_str().parse::<isize>().ok());
             (b.to_string(), n)
         } else {
-            (raw.trim().to_string(), None)
+            (working, None)
         };
+        if parsed_eq.is_some() {
+            eq_idx = parsed_eq;
+        }
         let (sel_str, exc_strs) = split_excludes(&base);
-        if sel_str.is_empty() {
+        let eff_sel_str = if sel_str.is_empty() && contains_filter.is_some() {
+            "*".to_string()
+        } else {
+            sel_str
+        };
+        if eff_sel_str.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let Ok(sel) = Selector::parse(&sel_str) else {
+        let Ok(sel) = Selector::parse(&eff_sel_str) else {
             return (Vec::new(), Vec::new());
         };
         last_excludes = exc_strs
@@ -567,6 +597,12 @@ fn select_fragments(html: &str, parse: &str, first: bool) -> (Vec<String>, Vec<S
         for chunk in &current_htmls {
             let doc = Html::parse_fragment(chunk);
             for el in doc.select(&sel) {
+                if let Some(ref needle) = contains_filter {
+                    let txt = element_clean_text(el, &last_excludes);
+                    if !txt.contains(needle.as_str()) {
+                        continue;
+                    }
+                }
                 matched.push(el.html());
             }
         }
@@ -694,8 +730,9 @@ pub fn drpy_pd(html: &str, rule: &str, base_url: &str) -> String {
     if !join_url_attr_re().is_match(&option) || special_url_re().is_match(&result) {
         return result;
     }
-    if let Some(idx) = result.find("http") {
-        result = result[idx..].to_string();
+    let lower = result.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        result = result.trim().to_string();
     } else {
         result = drpy_join_url(base_url, &result);
     }
@@ -734,7 +771,24 @@ const SANDBOX_BOOTSTRAP_JS: &str = r#"
     MD5: (v) => new Word(__host_crypto_hash('md5', toBytes(v))),
     SHA1: (v) => new Word(__host_crypto_hash('sha1', toBytes(v))),
     SHA256: (v) => new Word(__host_crypto_hash('sha256', toBytes(v))),
+    SHA512: (v) => new Word(__host_crypto_hash('sha512', toBytes(v))),
+    HmacMD5: (v, k) => new Word(__host_hmac('md5', toBytes(v), toBytes(k))),
+    HmacSHA1: (v, k) => new Word(__host_hmac('sha1', toBytes(v), toBytes(k))),
     HmacSHA256: (v, k) => new Word(__host_hmac_sha256(toBytes(v), toBytes(k))),
+    RC4: {
+      encrypt: (data, key) => {
+        const ctB64 = __host_rc4_op(toBytes(data), toBytes(key));
+        const w = new Word(ctB64);
+        return { ciphertext: w, toString: (fmt) => (fmt && fmt.name ? w.toString(fmt) : ctB64) };
+      },
+      decrypt: (cipher, key) => {
+        let ctB64 = '';
+        if (cipher && cipher.ciphertext && cipher.ciphertext.__isWord) ctB64 = cipher.ciphertext.__b64;
+        else if (cipher && cipher.__isWord) ctB64 = cipher.__b64;
+        else ctB64 = String(cipher ?? '').trim();
+        return new Word(__host_rc4_op(ctB64, toBytes(key)));
+      }
+    },
     AES: {
       encrypt: (data, key, cfg) => {
         const c = cfg || {};
@@ -932,6 +986,7 @@ pub struct ExecutableReview {
     pub artifacts: Vec<ExecutableArtifact>,
 }
 
+#[derive(Clone)]
 struct PreparedBundle {
     review: ExecutableReview,
     entry_url: String,
@@ -941,31 +996,43 @@ struct PreparedBundle {
     jar_files: Vec<(String, Vec<u8>)>,
 }
 
+const BUNDLE_CACHE_TTL: Duration = Duration::from_secs(180);
+const BUNDLE_CACHE_CAP: usize = 32;
+
 pub struct NativeQuickJsService {
     db: Arc<AppDatabase>,
     http: reqwest::Client,
     proxy: Arc<NativeProxyService>,
     approval_dir: PathBuf,
+    legacy_approval_dir: PathBuf,
     resource_dir: PathBuf,
     pending_reviews: Arc<Mutex<HashMap<String, ExecutableReview>>>,
+    bundle_cache: Arc<Mutex<HashMap<String, (Instant, PreparedBundle)>>>,
     local_stores: Arc<StdMutex<HashMap<String, HashMap<String, String>>>>,
 }
 
 impl NativeQuickJsService {
     pub fn new(
         db: Arc<AppDatabase>,
-        http: reqwest::Client,
+        _http: reqwest::Client,
         proxy: Arc<NativeProxyService>,
         user_data_dir: PathBuf,
         resource_dir: PathBuf,
     ) -> Self {
+        let public_http = ssrf_proxy::build_safe_http_client(
+            ssrf_proxy::OutboundPolicy::PublicOnly,
+            false,
+            5,
+        );
         Self {
             db,
-            http,
+            http: public_http,
             proxy,
             approval_dir: user_data_dir.join("executable-approvals"),
+            legacy_approval_dir: user_data_dir.join("source-engine").join("executable-approvals"),
             resource_dir,
             pending_reviews: Arc::new(Mutex::new(HashMap::new())),
+            bundle_cache: Arc::new(Mutex::new(HashMap::new())),
             local_stores: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -975,8 +1042,27 @@ impl NativeQuickJsService {
             .join(format!("{}.json", sha256_hex(source_id.as_bytes())))
     }
 
+    fn legacy_approval_path(&self, source_id: &str) -> PathBuf {
+        self.legacy_approval_dir
+            .join(format!("{}.json", sha256_hex(source_id.as_bytes())))
+    }
+
+    pub async fn has_any_approvals(&self) -> bool {
+        for dir in [&self.approval_dir, &self.legacy_approval_dir] {
+            if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+                if matches!(rd.next_entry().await, Ok(Some(_))) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     async fn read_approval(&self, source_id: &str) -> Option<Value> {
-        let raw = tokio::fs::read_to_string(self.approval_path(source_id)).await.ok()?;
+        let raw = match tokio::fs::read_to_string(self.approval_path(source_id)).await {
+            Ok(s) => s,
+            Err(_) => tokio::fs::read_to_string(self.legacy_approval_path(source_id)).await.ok()?,
+        };
         let v: Value = serde_json::from_str(&raw).ok()?;
         if v.get("schema").and_then(Value::as_i64) != Some(1)
             || v.get("sourceId").and_then(Value::as_str) != Some(source_id)
@@ -1014,10 +1100,7 @@ impl NativeQuickJsService {
 
     pub async fn executable_status(&self) -> Result<Value, String> {
         let list = self.db.list_sources().map_err(|e| e.to_string())?;
-        let has_files = tokio::fs::read_dir(&self.approval_dir)
-            .await
-            .ok()
-            .is_some();
+        let has_files = self.has_any_approvals().await;
         let pending = self.pending_reviews.lock().await.clone();
         let mut out = Vec::with_capacity(list.len());
         for source in list {
@@ -1080,11 +1163,13 @@ impl NativeQuickJsService {
         if !resp.status().is_success() {
             return Err(format!("HTTP {} while preparing executable review", resp.status().as_u16()));
         }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if bytes.is_empty() || bytes.len() > max_bytes {
+        let bytes = ssrf_proxy::read_response_capped(resp, max_bytes)
+            .await
+            .map_err(|e| format!("Executable artifact size is outside the review limit: {e}"))?;
+        if bytes.is_empty() {
             return Err("Executable artifact size is outside the review limit".into());
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     async fn prepare_bundle(&self, source: &Value) -> Result<PreparedBundle, String> {
@@ -1198,14 +1283,32 @@ impl NativeQuickJsService {
                 }
                 let manifest: Value =
                     serde_json::from_slice(&manifest_bytes).map_err(|e| format!("无效插件清单: {e}"))?;
-                let entry_rel = manifest.get("entry").and_then(Value::as_str).unwrap_or("index.js");
+                let entry_rel = manifest.get("entry").and_then(Value::as_str).unwrap_or("index.js").trim();
+                let entry_rel_path = Path::new(entry_rel);
+                if entry_rel.is_empty()
+                    || entry_rel_path.is_absolute()
+                    || entry_rel_path.components().any(|c| {
+                        matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_))
+                    })
+                {
+                    return Err("安全保护：插件清单 entry 路径不允许绝对路径或上级目录穿越".into());
+                }
                 let base_dir = Path::new(ep).parent().unwrap_or(Path::new("."));
-                let entry_path = base_dir.join(entry_rel);
-                let code_bytes = tokio::fs::read(&entry_path).await.map_err(|e| e.to_string())?;
+                let base_canon = base_dir
+                    .canonicalize()
+                    .map_err(|e| format!("无法解析插件根目录: {e}"))?;
+                let entry_path = base_dir.join(entry_rel_path);
+                let entry_canon = entry_path
+                    .canonicalize()
+                    .map_err(|e| format!("无法解析插件入口文件: {e}"))?;
+                if !entry_canon.starts_with(&base_canon) {
+                    return Err("安全保护：插件入口文件逃逸出插件根目录".into());
+                }
+                let code_bytes = tokio::fs::read(&entry_canon).await.map_err(|e| e.to_string())?;
                 if code_bytes.len() > MAX_CODE_BYTES {
                     return Err("Plugin entry exceeds review limit".into());
                 }
-                entry_url = entry_path.to_string_lossy().into_owned();
+                entry_url = entry_canon.to_string_lossy().into_owned();
                 entry_code = String::from_utf8_lossy(&code_bytes).into_owned();
                 artifacts.push(ExecutableArtifact {
                     location: ep.to_string(),
@@ -1415,11 +1518,13 @@ impl NativeQuickJsService {
             .get_source(source_id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "来源不存在".to_string())?;
+        let current_config_digest = executable_config_digest(&source);
         let review = match self.pending_reviews.lock().await.get(source_id).cloned() {
-            Some(r) => r,
-            None => self.prepare_review(&source).await?,
+            Some(r) if r.config_digest == current_config_digest => r,
+            _ => self.prepare_review(&source).await?,
         };
         self.write_approval(&review).await?;
+        self.bundle_cache.lock().await.retain(|k, _| !k.starts_with(&format!("{source_id}\0")));
         Ok(json!({
             "approved": true,
             "digest": review.config_digest
@@ -1428,7 +1533,9 @@ impl NativeQuickJsService {
 
     pub async fn revoke_executable(&self, source_id: &str) -> Result<Value, String> {
         self.pending_reviews.lock().await.remove(source_id);
+        self.bundle_cache.lock().await.retain(|k, _| !k.starts_with(&format!("{source_id}\0")));
         let _ = tokio::fs::remove_file(self.approval_path(source_id)).await;
+        let _ = tokio::fs::remove_file(self.legacy_approval_path(source_id)).await;
         Ok(Value::Bool(true))
     }
 
@@ -1452,7 +1559,36 @@ impl NativeQuickJsService {
 
     async fn load_verified_bundle(&self, source: &Value) -> Result<PreparedBundle, String> {
         let sid = source.get("id").and_then(Value::as_str).unwrap_or("");
-        let bundle = self.prepare_bundle(source).await?;
+        let kind = source.get("kind").and_then(Value::as_str).unwrap_or("");
+        let allow_cache = kind != "PLUGIN" && kind != "T3_JAR";
+        let cfg_digest = executable_config_digest(source);
+        let cache_key = format!("{sid}\0{cfg_digest}");
+        let cached_bundle = if allow_cache {
+            let guard = self.bundle_cache.lock().await;
+            guard
+                .get(&cache_key)
+                .filter(|(ts, _)| ts.elapsed() < BUNDLE_CACHE_TTL)
+                .map(|(_, b)| b.clone())
+        } else {
+            None
+        };
+        let bundle = match cached_bundle {
+            Some(b) => b,
+            None => {
+                let prepared = self.prepare_bundle(source).await?;
+                if allow_cache {
+                    let mut guard = self.bundle_cache.lock().await;
+                    guard.retain(|_, (ts, _)| ts.elapsed() < BUNDLE_CACHE_TTL);
+                    if guard.len() >= BUNDLE_CACHE_CAP {
+                        if let Some(old_k) = guard.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone()) {
+                            guard.remove(&old_k);
+                        }
+                    }
+                    guard.insert(cache_key, (Instant::now(), prepared.clone()));
+                }
+                prepared
+            }
+        };
         if requires_executable_approval(source) {
             let approval = self.read_approval(sid).await;
             let trusted = approval.as_ref().map(|a| {
@@ -1766,10 +1902,24 @@ class Spider:
             data = data.encode('utf-8')
         return self._request(url, data if data is not None else b'', params, cookies, hdrs, timeout, allow_redirects)
     def _request(self, url, data, params, cookies, headers, timeout, allow_redirects):
-        if parse.urlsplit(url).scheme not in ('http', 'https'):
+        import ipaddress, socket
+        parsed = parse.urlsplit(url)
+        if parsed.scheme not in ('http', 'https'):
             raise ValueError('HTTP(S) required')
+        host = (parsed.hostname or '').lower()
+        if not host or host in ('localhost', 'metadata.google.internal', 'metadata.goog', 'metadata'):
+            raise ValueError('Blocked host')
+        try:
+            for info in socket.getaddrinfo(host, None):
+                ip = ipaddress.ip_address(info[4][0])
+                if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    raise ValueError('Blocked non-public IP')
+        except ValueError:
+            raise
+        except Exception:
+            pass
         if params:
-            p = parse.urlsplit(url)
+            p = parsed
             q = '&'.join(filter(None, [p.query, parse.urlencode(params, doseq=True)]))
             url = parse.urlunsplit(p._replace(query=q))
         hdrs = dict(headers or {})
@@ -1813,7 +1963,8 @@ for att in data.get("attempts", []):
 raise RuntimeError(str(last_err or "Python Spider method failed"))
 "#;
         let mut cmd = tokio::process::Command::new("python");
-        cmd.args(["-I", "-c", runner])
+        cmd.kill_on_drop(true)
+            .args(["-I", "-c", runner])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -1993,7 +2144,7 @@ pub fn execute_in_quickjs_sandbox(
             )
             .map_err(|e| e.to_string())?;
 
-        // CryptoJS host bindings
+        // CryptoJS host bindings (MD5, SHA1, SHA256, SHA512, HMAC, RC4)
         globals
             .set(
                 "__host_crypto_hash",
@@ -2004,9 +2155,74 @@ pub fn execute_in_quickjs_sandbox(
                     let digest: Vec<u8> = match alg.as_str() {
                         "md5" => Md5::digest(&bytes).to_vec(),
                         "sha1" => Sha1::digest(&bytes).to_vec(),
+                        "sha512" => sha2::Sha512::digest(&bytes).to_vec(),
                         _ => Sha256::digest(&bytes).to_vec(),
                     };
                     base64::engine::general_purpose::STANDARD.encode(&digest)
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        globals
+            .set(
+                "__host_hmac",
+                Function::new(ctx.clone(), |alg: String, data_b64: String, key_b64: String| -> String {
+                    let data = base64::engine::general_purpose::STANDARD
+                        .decode(data_b64.trim())
+                        .unwrap_or_default();
+                    let key = base64::engine::general_purpose::STANDARD
+                        .decode(key_b64.trim())
+                        .unwrap_or_default();
+                    let digest: Option<Vec<u8>> = match alg.as_str() {
+                        "md5" => <hmac::Hmac<Md5> as Mac>::new_from_slice(&key).ok().map(|mut m| {
+                            m.update(&data);
+                            m.finalize().into_bytes().to_vec()
+                        }),
+                        "sha1" => <hmac::Hmac<Sha1> as Mac>::new_from_slice(&key).ok().map(|mut m| {
+                            m.update(&data);
+                            m.finalize().into_bytes().to_vec()
+                        }),
+                        _ => <HmacSha256 as Mac>::new_from_slice(&key).ok().map(|mut m| {
+                            m.update(&data);
+                            m.finalize().into_bytes().to_vec()
+                        }),
+                    };
+                    digest
+                        .map(|d| base64::engine::general_purpose::STANDARD.encode(&d))
+                        .unwrap_or_default()
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        globals
+            .set(
+                "__host_rc4_op",
+                Function::new(ctx.clone(), |data_b64: String, key_b64: String| -> String {
+                    let data = base64::engine::general_purpose::STANDARD
+                        .decode(data_b64.trim())
+                        .unwrap_or_default();
+                    let key = base64::engine::general_purpose::STANDARD
+                        .decode(key_b64.trim())
+                        .unwrap_or_default();
+                    if key.is_empty() {
+                        return base64::engine::general_purpose::STANDARD.encode(&data);
+                    }
+                    let mut s: [u8; 256] = core::array::from_fn(|i| i as u8);
+                    let mut j: u8 = 0;
+                    for i in 0..256 {
+                        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+                        s.swap(i, j as usize);
+                    }
+                    let mut out = Vec::with_capacity(data.len());
+                    let (mut i, mut j) = (0u8, 0u8);
+                    for b in data {
+                        i = i.wrapping_add(1);
+                        j = j.wrapping_add(s[i as usize]);
+                        s.swap(i as usize, j as usize);
+                        let k = s[s[i as usize].wrapping_add(s[j as usize]) as usize];
+                        out.push(b ^ k);
+                    }
+                    base64::engine::general_purpose::STANDARD.encode(&out)
                 })
                 .map_err(|e| e.to_string())?,
             )
@@ -2186,7 +2402,13 @@ pub fn execute_in_quickjs_sandbox(
                         (ns, name)
                     };
                     if let Ok(mut map) = ls_set.lock() {
-                        map.entry(sid_set.clone()).or_default().insert(key, value);
+                        let store = map.entry(sid_set.clone()).or_default();
+                        let cur_bytes: usize = store.iter().map(|(k, v)| k.len() + v.len()).sum();
+                        if (store.len() < 512 || store.contains_key(&key))
+                            && cur_bytes.saturating_add(key.len()).saturating_add(value.len()) <= 2 * 1024 * 1024
+                        {
+                            store.insert(key, value);
+                        }
                     }
                 })
                 .map_err(|e| e.to_string())?,
@@ -2225,10 +2447,16 @@ pub fn execute_in_quickjs_sandbox(
             )
             .map_err(|e| e.to_string())?;
 
-        // Synchronous HTTP request bridge with SSRF guard + reviewed $require whitelist
+        // Synchronous HTTP request bridge with SSRF guard, request cap, deadline clamping, GBK decode & redirect=false
         let http_c = http.clone();
+        let http_no_redir = ssrf_proxy::build_safe_http_client(
+            ssrf_proxy::OutboundPolicy::PublicOnly,
+            false,
+            0,
+        );
         let rt_c = rt_handle.clone();
         let reviewed_code = Arc::new(code_responses);
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         globals
             .set(
                 "__host_req",
@@ -2257,23 +2485,33 @@ pub fn execute_in_quickjs_sandbox(
                             )),
                         };
                     }
+                    if req_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 32 {
+                        return Ok(json!({ "content": "", "headers": {}, "code": 429, "url": url_str }).to_string());
+                    }
                     if ssrf_proxy::validate_outbound_url(&url_str, true, None).is_err() {
                         return Ok(json!({ "content": "", "headers": {}, "code": 403, "url": url_str }).to_string());
+                    }
+                    let remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+                    if remaining_ms < 200 {
+                        return Ok(json!({ "content": "", "headers": {}, "code": 408, "url": url_str }).to_string());
                     }
                     let method_str = opts
                         .get("method")
                         .and_then(Value::as_str)
                         .unwrap_or("GET")
                         .to_ascii_uppercase();
-                    let timeout_s = opts
+                    let requested_timeout = opts
                         .get("timeout")
                         .or_else(|| opts.get("timeoutMs"))
                         .and_then(Value::as_u64)
-                        .unwrap_or(15_000)
-                        .clamp(1_000, 20_000);
+                        .unwrap_or(12_000)
+                        .clamp(1_000, 18_000);
+                    let timeout_s = requested_timeout.min(remaining_ms);
+                    let follow_redir = opts.get("redirect").and_then(Value::as_bool) != Some(false)
+                        && opts.get("redirect").and_then(Value::as_i64) != Some(0);
                     let method = reqwest::Method::from_bytes(method_str.as_bytes())
                         .unwrap_or(reqwest::Method::GET);
-                    let http_inner = http_c.clone();
+                    let http_inner = if follow_redir { http_c.clone() } else { http_no_redir.clone() };
                     let url_inner = url_str.clone();
                     let res = rt_c.block_on(async move {
                         let mut rb = http_inner
@@ -2282,7 +2520,9 @@ pub fn execute_in_quickjs_sandbox(
                         if let Some(hdrs) = opts.get("headers").and_then(Value::as_object) {
                             for (k, v) in hdrs {
                                 if let Some(sv) = v.as_str() {
-                                    rb = rb.header(k.as_str(), sv);
+                                    if !sv.contains('\r') && !sv.contains('\n') {
+                                        rb = rb.header(k.as_str(), sv);
+                                    }
                                 }
                             }
                         }
@@ -2299,26 +2539,38 @@ pub fn execute_in_quickjs_sandbox(
                         let code = resp.status().as_u16();
                         let final_url = resp.url().to_string();
                         let mut resp_hdrs = Map::new();
+                        let mut ct_lower = String::new();
                         for (k, v) in resp.headers() {
                             if let Ok(sv) = v.to_str() {
+                                if k.as_str().eq_ignore_ascii_case("content-type") {
+                                    ct_lower = sv.to_ascii_lowercase();
+                                }
                                 resp_hdrs.insert(k.as_str().to_string(), Value::String(sv.to_string()));
                             }
                         }
-                        let bytes = resp.bytes().await.ok()?;
-                        let capped = if bytes.len() > 8 * 1024 * 1024 {
-                            &bytes[..8 * 1024 * 1024]
-                        } else {
-                            &bytes[..]
-                        };
-                        let content = if opts.get("buffer").and_then(Value::as_i64) == Some(2)
+                        let bytes = ssrf_proxy::read_response_capped(resp, 8 * 1024 * 1024).await.ok()?;
+                        let buf_mode = opts.get("buffer").and_then(Value::as_i64).unwrap_or(0);
+                        let content_val = if buf_mode == 2
                             || opts.get("toBase64").and_then(Value::as_bool) == Some(true)
                         {
-                            base64::engine::general_purpose::STANDARD.encode(capped)
+                            Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes))
+                        } else if buf_mode == 1 {
+                            Value::Array(bytes.iter().map(|b| json!(*b)).collect())
                         } else {
-                            String::from_utf8_lossy(capped).into_owned()
+                            let want_gbk = ct_lower.contains("gbk")
+                                || ct_lower.contains("gb2312")
+                                || ct_lower.contains("gb18030");
+                            let text = if want_gbk {
+                                encoding_rs::GB18030.decode(&bytes).0.into_owned()
+                            } else if let Ok(s) = std::str::from_utf8(&bytes) {
+                                s.to_string()
+                            } else {
+                                encoding_rs::GB18030.decode(&bytes).0.into_owned()
+                            };
+                            Value::String(text)
                         };
                         Some(json!({
-                            "content": content,
+                            "content": content_val,
                             "headers": Value::Object(resp_hdrs),
                             "code": code,
                             "url": final_url
@@ -2356,17 +2608,17 @@ pub fn execute_in_quickjs_sandbox(
                 .map_err(|e| format!("QuickJS 脚本执行失败: {e}"))?;
         }
 
-        // Initialize spider if init() exists
+        // Initialize spider if init() exists (surface Promise rejection instead of silently ignoring)
         let init_arg = if !rule_ext.is_empty() {
             serde_json::to_string(rule_ext).unwrap_or_else(|_| "\"\"".into())
         } else {
             json!({ "sourceId": source_id }).to_string()
         };
         let init_js = format!(
-            "globalThis.__initDone = Promise.resolve((globalThis.__spider && typeof globalThis.__spider.init === 'function') ? globalThis.__spider.init({init_arg}) : null).then(v => {{ if (v && typeof v === 'object') globalThis.__spider = v; }});"
+            "Promise.resolve((globalThis.__spider && typeof globalThis.__spider.init === 'function') ? globalThis.__spider.init({init_arg}) : null).then(v => {{ if (v && typeof v === 'object') globalThis.__spider = v; return 'ok'; }})"
         );
-        let _: JsValue = ctx.eval(init_js).map_err(|e| format!("Spider init 失败: {e}"))?;
-        while ctx.execute_pending_job() {}
+        let init_promise: Promise = ctx.eval(init_js).map_err(|e| format!("Spider init 失败: {e}"))?;
+        let _ = init_promise.finish::<String>().map_err(|e| format!("Spider init 执行失败: {e}"))?;
 
         let mut last_err = String::from("JS Spider method failed");
         for (method, args) in attempts {

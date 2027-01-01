@@ -1,3 +1,19 @@
-import { createRouter,createWebHashHistory } from 'vue-router';
-import HomeShellView from './views/HomeShellView.vue';import VodView from './views/VodView.vue';import LiveView from './views/LiveView.vue';import MusicView from './views/MusicView.vue';import SearchView from './views/SearchView.vue';import PlayerView from './views/PlayerView.vue';import FavoritesView from './views/FavoritesView.vue';import SourcesView from './views/SourcesView.vue';import HistoryView from './views/HistoryView.vue';import SettingsView from './views/SettingsView.vue';
-export const router=createRouter({history:createWebHashHistory(),routes:[{path:'/',component:HomeShellView},{path:'/vod',component:VodView},{path:'/live',component:LiveView},{path:'/music',component:MusicView},{path:'/search',component:SearchView},{path:'/favorites',component:FavoritesView},{path:'/player',component:PlayerView},{path:'/history',component:HistoryView},{path:'/sources',component:SourcesView},{path:'/settings',component:SettingsView}]});
+import { createRouter, createWebHashHistory } from 'vue-router';
+import HomeShellView from './views/HomeShellView.vue';
+
+export const router = createRouter({
+  history: createWebHashHistory(),
+  routes: [
+    { path: '/', component: HomeShellView },
+    { path: '/vod', component: () => import('./views/VodView.vue') },
+    { path: '/live', component: () => import('./views/LiveView.vue') },
+    { path: '/music', component: () => import('./views/MusicView.vue') },
+    { path: '/search', component: () => import('./views/SearchView.vue') },
+    { path: '/favorites', component: () => import('./views/FavoritesView.vue') },
+    { path: '/player', component: () => import('./views/PlayerView.vue') },
+    { path: '/fullscreen-overlay', component: () => import('./views/FullscreenOverlayView.vue') },
+    { path: '/history', component: () => import('./views/HistoryView.vue') },
+    { path: '/sources', component: () => import('./views/SourcesView.vue') },
+    { path: '/settings', component: () => import('./views/SettingsView.vue') }
+  ]
+});

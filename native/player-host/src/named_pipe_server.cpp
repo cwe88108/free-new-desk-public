@@ -21,7 +21,7 @@ PSECURITY_DESCRIPTOR current_user_security(){
   if(!found)return nullptr;
   LPWSTR sid=nullptr;
   if(!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid,&sid))return nullptr;
-  const std::wstring dacl=L"D:P(A;;GA;;;"+std::wstring(sid)+L")";
+  const std::wstring dacl=L"D:P(A;;GA;;;"+std::wstring(sid)+L")S:(ML;;NW;;;ME)";
   LocalFree(sid);
   PSECURITY_DESCRIPTOR descriptor=nullptr;
   if(!ConvertStringSecurityDescriptorToSecurityDescriptorW(dacl.c_str(),SDDL_REVISION_1,&descriptor,nullptr))return nullptr;
@@ -41,6 +41,7 @@ bool finish_io(HANDLE pipe,OVERLAPPED& operation,BOOL started,DWORD& bytes,DWORD
 NamedPipeServer::NamedPipeServer(std::wstring pipeName,Handler handler,unsigned long expectedParentPid):pipeName_(std::move(pipeName)),handler_(std::move(handler)),expectedParentPid_(expectedParentPid){}
 
 int NamedPipeServer::run(){
+  if(expectedParentPid_==0)return 2;
   constexpr std::size_t listenerCount=4;
   const auto descriptor=current_user_security();
   if(!descriptor)return 2;

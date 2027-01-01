@@ -90,15 +90,13 @@ const outcomeSummary = computed(() => ({
 }));
 const failedOutcomes = computed(() => outcomes.value.filter((item) => item.status === 'failed' || item.status === 'timeout'));
 
-function escapeHtml(value: string) {
-  return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char] ?? char);
-}
-function highlightName(name: string) {
+function highlightParts(name: string): Array<{ text: string; hit: boolean }> {
   const term = keyword.value.trim();
-  const safe = escapeHtml(name);
-  if (!term) return safe;
-  const escapedTerm = escapeHtml(term).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return safe.replace(new RegExp(escapedTerm, 'gi'), (match) => `<mark>${match}</mark>`);
+  if (!term) return [{ text: name, hit: false }];
+  const escapedTerm = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = name.split(new RegExp(`(${escapedTerm})`, 'gi')).filter((part) => part.length > 0);
+  const lower = term.toLowerCase();
+  return parts.map((text) => ({ text, hit: text.toLowerCase() === lower }));
 }
 function visibleGroupItems(group: Group): VideoCard[] {
   return expandedGroups.value.has(group.sourceId) ? group.items : group.items.slice(0, PAGE_SIZE);
@@ -499,7 +497,12 @@ const descriptionText = computed(() => descriptionToText(detail.value?.descripti
                   <PosterImage :src="item.poster" :alt="item.name + ' 海报'" />
                   <span v-if="item.remark" class="sr-ep">{{ item.remark }}</span>
                 </div>
-                <strong class="sr-poster-title" v-html="highlightName(item.name)" />
+                <strong class="sr-poster-title">
+                  <template v-for="(part, idx) in highlightParts(item.name)" :key="idx">
+                    <mark v-if="part.hit">{{ part.text }}</mark>
+                    <template v-else>{{ part.text }}</template>
+                  </template>
+                </strong>
               </button>
             </div>
           </section>

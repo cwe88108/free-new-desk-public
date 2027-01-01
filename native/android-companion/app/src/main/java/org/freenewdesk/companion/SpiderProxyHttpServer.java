@@ -4,6 +4,8 @@ import android.content.Context;
 import android.os.Build;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -16,18 +18,22 @@ import java.util.regex.Pattern;
 
 /**
  * HTTP/1.1 Companion RPC & Proxy server for Free New Desk desktop.
- * - Authenticated /rpc endpoint (Bearer token) for spider lifecycle & calls.
- * - LAN/loopback-restricted /proxy endpoint supporting GET/HEAD/POST/OPTIONS and CatVod /proxy?do=ck
- *   for plugin web config centers (e.g. Wexconfig) and proxied streams.
+ * - Authenticated /rpc endpoint (master Bearer token only) for spider lifecycle & calls.
+ * - Stream-ticket / same-origin Cookie / Bearer authenticated /proxy and /local-forward endpoints
+ *   with Host allowlist (anti-DNS-rebinding), no ACAO: *, no LAN auth bypass, and CRLF sanitization.
  */
 final class SpiderProxyHttpServer implements AutoCloseable {
     static final int DEFAULT_PORT = 18765;
     private static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_HEADER_BYTES = 16 * 1024;
+    private static final int MAX_HEADER_LINES = 64;
     private static final int MAX_MANIFEST_REWRITE_BYTES = 2 * 1024 * 1024;
+    private static final String STREAM_TICKET_CONTEXT = "fnd-stream-ticket-v1";
     private static final Pattern EMBEDDED_LOCAL_URL_PATTERN = Pattern.compile(
         "(?i)https?://(?:127\\.0\\.0\\.1|localhost|10\\.0\\.2\\.15|10\\.0\\.2\\.16):(\\d{1,5})(/[^\\s\"'<>\\\\]*)"
     );
     private final String token;
+    private final String streamTicket;
     private final boolean allowLan;
     private final int port;
     private final String lanHost;
@@ -35,19 +41,20 @@ final class SpiderProxyHttpServer implements AutoCloseable {
     private final RemoteDialogBridge dialogBridge;
     private final ServerSocket serverSocket;
     private final ExecutorService workers = new ThreadPoolExecutor(
-        16,
-        128,
+        8,
+        96,
         60L,
         TimeUnit.SECONDS,
-        new SynchronousQueue<>(),
-        new ThreadPoolExecutor.CallerRunsPolicy()
+        new ArrayBlockingQueue<>(128),
+        new ThreadPoolExecutor.AbortPolicy()
     );
     private final AtomicInteger requestCount = new AtomicInteger(0);
     private volatile boolean closed = false;
     private volatile String lastStatus = "服务就绪，等待桌面端连接";
 
     SpiderProxyHttpServer(Context context, String token, boolean allowLan, int port) throws IOException {
-        this.token = token;
+        this.token = token == null ? "" : token.trim();
+        this.streamTicket = deriveStreamTicket(this.token);
         this.allowLan = allowLan;
         this.port = port;
         this.lanHost = allowLan ? selectLanIpv4() : "127.0.0.1";
@@ -58,6 +65,18 @@ final class SpiderProxyHttpServer implements AutoCloseable {
         InetAddress bindAddr = allowLan ? InetAddress.getByName("0.0.0.0") : InetAddress.getByName("127.0.0.1");
         this.serverSocket.bind(new InetSocketAddress(bindAddr, port), 64);
         this.bridge.setProxyInfo(this.serverSocket.getLocalPort(), this.lanHost);
+    }
+
+    static String deriveStreamTicket(String masterToken) {
+        if (masterToken == null || masterToken.trim().isEmpty()) return "";
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(masterToken.trim().getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] digest = mac.doFinal(STREAM_TICKET_CONTEXT.getBytes(StandardCharsets.US_ASCII));
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+        } catch (Exception e) {
+            throw new IllegalStateException("HMAC-SHA256 unavailable", e);
+        }
     }
 
     int getRequestCount() { return requestCount.get(); }
@@ -74,8 +93,17 @@ final class SpiderProxyHttpServer implements AutoCloseable {
             while (!closed) {
                 try {
                     Socket socket = serverSocket.accept();
-                    socket.setSoTimeout(60_000);
-                    workers.execute(() -> handleClient(socket));
+                    socket.setSoTimeout(30_000);
+                    try {
+                        workers.execute(() -> handleClient(socket));
+                    } catch (RejectedExecutionException overloaded) {
+                        try {
+                            sendJson(socket, 503, new JSONObject().put("error", "server-busy"));
+                        } catch (Throwable ignored) {
+                        } finally {
+                            try { socket.close(); } catch (IOException ignored) { }
+                        }
+                    }
                 } catch (IOException e) {
                     if (!closed) lastStatus = "监听异常: " + e.getMessage();
                 }
@@ -87,28 +115,43 @@ final class SpiderProxyHttpServer implements AutoCloseable {
 
     private void handleClient(Socket socket) {
         try (socket) {
-            InputStream in = socket.getInputStream();
-            ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
-            int state = 0;
-            while (state < 4) {
-                int c = in.read();
-                if (c < 0 || headerBuf.size() >= 16_384) return;
-                headerBuf.write(c);
-                state = (c == (state % 2 == 0 ? '\r' : '\n')) ? state + 1 : (c == '\r' ? 1 : 0);
-            }
-            String[] lines = headerBuf.toString(StandardCharsets.US_ASCII.name()).split("\r\n");
-            if (lines.length == 0) return;
-            String[] reqLine = lines[0].split(" ");
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 8192);
+            List<String> lines = readHttpHeaderLines(in);
+            if (lines == null || lines.isEmpty()) return;
+
+            String[] reqLine = lines.get(0).split(" ");
             if (reqLine.length < 3) return;
             String method = reqLine[0].toUpperCase(Locale.ROOT);
             String fullPath = reqLine[1];
             Map<String, String> headers = new HashMap<>();
-            for (int i = 1; i < lines.length; i++) {
-                int idx = lines[i].indexOf(':');
-                if (idx > 0) {
-                    headers.put(lines[i].substring(0, idx).trim().toLowerCase(Locale.ROOT),
-                        lines[i].substring(idx + 1).trim());
+            boolean sawContentLength = false;
+            for (int i = 1; i < lines.size(); i++) {
+                String line = lines.get(i);
+                int idx = line.indexOf(':');
+                if (idx <= 0) continue;
+                String k = line.substring(0, idx).trim().toLowerCase(Locale.ROOT);
+                String v = line.substring(idx + 1).trim();
+                if ("transfer-encoding".equals(k)) {
+                    sendJson(socket, 400, new JSONObject().put("error", "transfer-encoding-not-supported"));
+                    return;
                 }
+                if ("content-length".equals(k)) {
+                    if (sawContentLength) {
+                        sendJson(socket, 400, new JSONObject().put("error", "duplicate-content-length"));
+                        return;
+                    }
+                    sawContentLength = true;
+                }
+                if ("cookie".equals(k) && headers.containsKey("cookie")) {
+                    headers.put("cookie", headers.get("cookie") + "; " + v);
+                } else {
+                    headers.put(k, v);
+                }
+            }
+
+            if (!isAllowedHostHeader(headers.get("host"))) {
+                sendJson(socket, 403, new JSONObject().put("error", "invalid-host"));
+                return;
             }
 
             String pathOnly = fullPath;
@@ -129,34 +172,21 @@ final class SpiderProxyHttpServer implements AutoCloseable {
 
             if ("/proxy".equals(pathOnly) || pathOnly.startsWith("/proxy/")) {
                 Map<String, String> params = parseQuery(query);
+                String queryTicket = params.remove("_fnd_ticket");
+                params.remove("_fnd_token");
                 String authHeader = headers.get("authorization");
-                String queryToken = params.remove("_fnd_token");
-                boolean okAuth = constantEquals("Bearer " + token, authHeader)
-                    || constantEquals(token, queryToken)
-                    || isPrivateOrLoopback(socket.getInetAddress());
-                if (!okAuth) {
-                    sendJson(socket, 401, new JSONObject().put("error", "unauthorized"));
-                    return;
-                }
-                if ("OPTIONS".equals(method)) {
-                    String cors = "HTTP/1.1 204 No Content\r\n"
-                        + "Access-Control-Allow-Origin: *\r\n"
-                        + "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
-                        + "Access-Control-Allow-Headers: *\r\n"
-                        + "Content-Length: 0\r\n"
-                        + "Connection: close\r\n\r\n";
-                    OutputStream out = socket.getOutputStream();
-                    out.write(cors.getBytes(StandardCharsets.US_ASCII));
-                    out.flush();
-                    return;
-                }
-                // CatVod standard local proxy port health probe (/proxy?do=ck -> "ok")
-                if (("GET".equals(method) || "HEAD".equals(method)) && "ck".equals(params.get("do"))) {
+                String cookieTicket = extractCookieValue(headers.get("cookie"), "fnd_ticket");
+
+                // Allow only loopback in-process CatVod health probe (/proxy?do=ck -> literal "ok")
+                boolean isLoopbackCkProbe = ("GET".equals(method) || "HEAD".equals(method))
+                    && "ck".equals(params.get("do"))
+                    && socket.getInetAddress() != null
+                    && socket.getInetAddress().isLoopbackAddress();
+                if (isLoopbackCkProbe) {
                     OutputStream out = socket.getOutputStream();
                     String head = "HTTP/1.1 200 OK\r\n"
                         + "Content-Type: text/plain; charset=utf-8\r\n"
                         + "Content-Length: 2\r\n"
-                        + "Access-Control-Allow-Origin: *\r\n"
                         + "Cache-Control: no-store\r\n"
                         + "Connection: close\r\n\r\n";
                     out.write(head.getBytes(StandardCharsets.US_ASCII));
@@ -164,8 +194,33 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                     out.flush();
                     return;
                 }
-                // Forward selected request headers and POST body for plugin config pages
-                for (String key : new String[]{"range", "user-agent", "referer", "origin", "accept", "cookie", "authorization", "content-type"}) {
+
+                boolean authedByQueryTicket = !streamTicket.isEmpty() && constantEquals(streamTicket, queryTicket);
+                boolean authedByCookie = !streamTicket.isEmpty() && constantEquals(streamTicket, cookieTicket);
+                boolean authedByBearer = !token.isEmpty() && constantEquals("Bearer " + token, authHeader);
+                if (!authedByQueryTicket && !authedByCookie && !authedByBearer) {
+                    sendJson(socket, 401, new JSONObject().put("error", "unauthorized"));
+                    return;
+                }
+                if ("OPTIONS".equals(method)) {
+                    sendJson(socket, 405, new JSONObject().put("error", "method-not-allowed"));
+                    return;
+                }
+                if (("GET".equals(method) || "HEAD".equals(method)) && "ck".equals(params.get("do"))) {
+                    OutputStream out = socket.getOutputStream();
+                    String head = "HTTP/1.1 200 OK\r\n"
+                        + "Content-Type: text/plain; charset=utf-8\r\n"
+                        + "Content-Length: 2\r\n"
+                        + "Cache-Control: no-store\r\n"
+                        + "Connection: close\r\n\r\n";
+                    out.write(head.getBytes(StandardCharsets.US_ASCII));
+                    if (!"HEAD".equals(method)) out.write("ok".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    return;
+                }
+
+                // Forward selected request headers and POST body for plugin config pages (strip internal token/ticket)
+                for (String key : new String[]{"range", "user-agent", "referer", "origin", "accept", "cookie", "content-type"}) {
                     String val = headers.get(key);
                     if (val != null && !val.isEmpty()) params.putIfAbsent(key, val);
                 }
@@ -185,20 +240,27 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                         String ct = headers.getOrDefault("content-type", "");
                         if (ct.toLowerCase(Locale.ROOT).contains("application/x-www-form-urlencoded")) {
                             for (Map.Entry<String, String> e : parseQuery(bodyText).entrySet()) {
-                                params.putIfAbsent(e.getKey(), e.getValue());
+                                if (!"_fnd_ticket".equals(e.getKey()) && !"_fnd_token".equals(e.getKey())) {
+                                    params.putIfAbsent(e.getKey(), e.getValue());
+                                }
                             }
                         }
                     }
                 }
-                serveProxy(socket, method, params, headers);
+                serveProxy(socket, method, params, headers, authedByQueryTicket);
                 return;
             }
 
-            if (("GET".equals(method) || "HEAD".equals(method)) && ("/local-forward".equals(pathOnly) || pathOnly.startsWith("/local-forward/"))) {
+            if (("GET".equals(method) || "HEAD".equals(method))
+                && ("/local-forward".equals(pathOnly) || pathOnly.startsWith("/local-forward/"))) {
                 Map<String, String> params = parseQuery(query);
+                String queryTicket = params.remove("_fnd_ticket");
+                params.remove("_fnd_token");
                 String authHeader = headers.get("authorization");
-                String queryToken = params.remove("_fnd_token");
-                boolean okAuth = constantEquals("Bearer " + token, authHeader) || constantEquals(token, queryToken);
+                String cookieTicket = extractCookieValue(headers.get("cookie"), "fnd_ticket");
+                boolean okAuth = (!streamTicket.isEmpty() && constantEquals(streamTicket, queryTicket))
+                    || (!streamTicket.isEmpty() && constantEquals(streamTicket, cookieTicket))
+                    || (!token.isEmpty() && constantEquals("Bearer " + token, authHeader));
                 if (!okAuth) {
                     sendJson(socket, 401, new JSONObject().put("error", "unauthorized"));
                     return;
@@ -207,7 +269,7 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                 return;
             }
 
-            if (!constantEquals("Bearer " + token, headers.get("authorization"))) {
+            if (token.isEmpty() || !constantEquals("Bearer " + token, headers.get("authorization"))) {
                 sendJson(socket, 401, new JSONObject().put("error", "unauthorized"));
                 return;
             }
@@ -238,6 +300,110 @@ final class SpiderProxyHttpServer implements AutoCloseable {
         } catch (Throwable ignored) { }
     }
 
+    private static List<String> readHttpHeaderLines(BufferedInputStream in) throws IOException {
+        List<String> lines = new ArrayList<>();
+        ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+        int totalBytes = 0;
+        while (true) {
+            lineBuf.reset();
+            int prev = -1;
+            while (true) {
+                int c = in.read();
+                if (c < 0) return null;
+                totalBytes++;
+                if (totalBytes > MAX_HEADER_BYTES) return null;
+                if (prev == '\r' && c == '\n') {
+                    byte[] raw = lineBuf.toByteArray();
+                    // Strip trailing '\r'
+                    String line = new String(raw, 0, Math.max(0, raw.length - 1), StandardCharsets.US_ASCII);
+                    if (line.isEmpty()) {
+                        return lines;
+                    }
+                    lines.add(line);
+                    if (lines.size() > MAX_HEADER_LINES) return null;
+                    break;
+                }
+                lineBuf.write(c);
+                prev = c;
+            }
+        }
+    }
+
+    private boolean isAllowedHostHeader(String hostHdr) {
+        if (hostHdr == null || hostHdr.trim().isEmpty()) return false;
+        String h = hostHdr.trim().toLowerCase(Locale.ROOT);
+        if (h.contains("/") || h.contains("@") || h.contains(" ") || h.contains("\r") || h.contains("\n")) {
+            return false;
+        }
+        String hostPart = h;
+        int actualPort = serverSocket.getLocalPort();
+        if (h.startsWith("[")) {
+            int close = h.indexOf(']');
+            if (close < 0) return false;
+            hostPart = h.substring(1, close);
+            if (close + 1 < h.length()) {
+                if (h.charAt(close + 1) != ':') return false;
+                try {
+                    if (Integer.parseInt(h.substring(close + 2)) != actualPort) return false;
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+            }
+        } else {
+            int colon = h.lastIndexOf(':');
+            if (colon >= 0) {
+                hostPart = h.substring(0, colon);
+                try {
+                    if (Integer.parseInt(h.substring(colon + 1)) != actualPort) return false;
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+            }
+        }
+        if ("127.0.0.1".equals(hostPart) || "localhost".equals(hostPart) || "::1".equals(hostPart)
+            || "10.0.2.15".equals(hostPart) || "10.0.2.16".equals(hostPart)) {
+            return true;
+        }
+        if (!allowLan) return false;
+        if (lanHost != null && !lanHost.isEmpty() && lanHost.equalsIgnoreCase(hostPart)) {
+            return true;
+        }
+        return isRfc1918Ipv4Literal(hostPart);
+    }
+
+    private static boolean isRfc1918Ipv4Literal(String host) {
+        String[] parts = host.split("\\.");
+        if (parts.length != 4) return false;
+        int[] o = new int[4];
+        try {
+            for (int i = 0; i < 4; i++) {
+                o[i] = Integer.parseInt(parts[i]);
+                if (o[i] < 0 || o[i] > 255) return false;
+            }
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        return o[0] == 10
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 172 && o[1] >= 16 && o[1] <= 31);
+    }
+
+    private static String extractCookieValue(String cookieHeader, String name) {
+        if (cookieHeader == null || cookieHeader.isEmpty()) return null;
+        for (String part : cookieHeader.split(";")) {
+            String trimmed = part.trim();
+            int eq = trimmed.indexOf('=');
+            if (eq > 0 && name.equals(trimmed.substring(0, eq).trim())) {
+                return trimmed.substring(eq + 1).trim();
+            }
+        }
+        return null;
+    }
+
+    private static String sanitizeHeaderValue(String v) {
+        return v == null ? "" : v.replace("\r", "").replace("\n", "").replace("\0", "");
+    }
+
     private JSONObject dispatchRpc(JSONObject req) throws Exception {
         String rpcMethod = req.getString("method");
         switch (rpcMethod) {
@@ -255,6 +421,7 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                     .put("quickjs", bridge.isQuickJsReady())
                     .put("lanHost", lanHost)
                     .put("proxyPort", serverSocket.getLocalPort())
+                    .put("streamTicket", streamTicket)
                     .put("nowEpochMs", System.currentTimeMillis())
                     .put("loadedJars", bridge.loadedJarCount())
                     .put("activeSpiders", bridge.activeSpiderCount());
@@ -263,11 +430,12 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                 String sourceId = req.getString("sourceId");
                 String jarUrl = req.getString("jarUrl");
                 String jarMd5 = req.optString("jarMd5", "");
+                String jarSha256 = req.optString("jarSha256", "");
                 String className = req.getString("className");
                 String ext = req.optString("ext", "");
                 Map<String, String> hdrs = jsonToStringMap(req.optJSONObject("headers"));
                 lastStatus = "初始化爬虫: " + className;
-                bridge.initSpider(sourceId, jarUrl, jarMd5, className, ext, hdrs);
+                bridge.initSpider(sourceId, jarUrl, jarMd5, jarSha256, className, ext, hdrs);
                 lastStatus = "就绪: " + className + " (已加载 " + bridge.loadedJarCount() + " JAR)";
                 return new JSONObject().put("ok", true).put("sourceId", sourceId);
             }
@@ -332,7 +500,6 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                 if (raw == null || raw.trim().isEmpty()) {
                     JSONObject dialog = dialogBridge.waitForDialogSnapshot(wasResumed ? 1_400L : 900L);
                     if ((dialog == null || !dialog.optBoolean("open", false)) && !wasResumed && activityReady) {
-                        // Retry once after cold foreground wake in case Activity window attached slightly later.
                         raw = bridge.action(sourceId, actionPayload);
                         out.put("data", raw);
                         if (raw == null || raw.trim().isEmpty()) {
@@ -348,14 +515,11 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                 return out;
             }
 
-            case "dialog/snapshot": {
+            case "dialog/snapshot":
                 return new JSONObject().put("ok", true).put("dialog", dialogBridge.snapshot());
-            }
 
-            case "dialog/click": {
-                String nodeId = req.optString("nodeId", "");
-                return new JSONObject().put("ok", true).put("dialog", dialogBridge.clickNode(nodeId));
-            }
+            case "dialog/click":
+                return new JSONObject().put("ok", true).put("dialog", dialogBridge.clickNode(req.optString("nodeId", "")));
 
             case "dialog/submit": {
                 Map<String, String> inputs = jsonToStringMap(req.optJSONObject("inputs"));
@@ -363,54 +527,63 @@ final class SpiderProxyHttpServer implements AutoCloseable {
                 return new JSONObject().put("ok", true).put("dialog", dialogBridge.submit(inputs, clickNodeId));
             }
 
-            case "dialog/dismiss": {
+            case "dialog/dismiss":
                 return new JSONObject().put("ok", true).put("dialog", dialogBridge.dismissTopDialog());
-            }
 
-            case "spider/destroy": {
+            case "spider/destroy":
                 bridge.destroySpider(req.optString("sourceId", ""));
                 return new JSONObject().put("ok", true);
-            }
 
-            case "spider/clearCache": {
+            case "spider/clearCache":
                 bridge.clearAll();
                 return new JSONObject().put("ok", true);
-            }
 
             default:
                 return new JSONObject().put("ok", false).put("error", "unknown method: " + rpcMethod);
         }
     }
 
-    private void serveProxy(Socket socket, String method, Map<String, String> params, Map<String, String> reqHeaders) throws IOException {
+    private void serveProxy(
+        Socket socket,
+        String method,
+        Map<String, String> params,
+        Map<String, String> reqHeaders,
+        boolean emitSessionCookie
+    ) throws IOException {
         String sourceId = params.remove("_fnd_source");
         String publicOrigin = resolvePublicOrigin(reqHeaders);
         try {
             Object[] res = bridge.invokeProxy(sourceId, params);
             int status = res.length > 0 && res[0] instanceof Number ? ((Number) res[0]).intValue() : 200;
-            String mime = res.length > 1 && res[1] != null ? String.valueOf(res[1]) : "text/html; charset=utf-8";
+            String mime = res.length > 1 && res[1] != null ? sanitizeHeaderValue(String.valueOf(res[1])) : "text/html; charset=utf-8";
             if (mime.trim().isEmpty()) mime = "text/html; charset=utf-8";
             Object bodyObj = res.length > 2 ? res[2] : null;
             OutputStream out = socket.getOutputStream();
             StringBuilder hdr = new StringBuilder();
             hdr.append("HTTP/1.1 ").append(status).append(" ").append(httpReasonPhrase(status)).append("\r\n");
             hdr.append("Content-Type: ").append(mime).append("\r\n");
-            hdr.append("Access-Control-Allow-Origin: *\r\n");
+            hdr.append("X-Content-Type-Options: nosniff\r\n");
             hdr.append("Cache-Control: no-store\r\n");
+            if (emitSessionCookie && !streamTicket.isEmpty()) {
+                hdr.append("Set-Cookie: fnd_ticket=").append(streamTicket)
+                    .append("; HttpOnly; SameSite=Lax; Path=/\r\n");
+            }
             hdr.append("Connection: close\r\n");
             if (res.length > 3 && res[3] instanceof Map) {
                 for (Object entryObj : ((Map<?, ?>) res[3]).entrySet()) {
                     Map.Entry<?, ?> e = (Map.Entry<?, ?>) entryObj;
                     if (e.getKey() != null && e.getValue() != null) {
-                        String k = String.valueOf(e.getKey()).replaceAll("[\\r\\n]", "");
-                        String v = String.valueOf(e.getValue()).replaceAll("[\\r\\n]", "");
+                        String k = sanitizeHeaderValue(String.valueOf(e.getKey()));
+                        String v = sanitizeHeaderValue(String.valueOf(e.getValue()));
+                        if (k.isEmpty()) continue;
                         if (k.equalsIgnoreCase("location")) {
-                            v = rewriteRedirectLocation(v, 0, publicOrigin);
+                            v = sanitizeHeaderValue(rewriteRedirectLocation(v, 0, publicOrigin));
                         }
                         if (!k.equalsIgnoreCase("content-length")
                             && !k.equalsIgnoreCase("transfer-encoding")
                             && !k.equalsIgnoreCase("connection")
-                            && !k.equalsIgnoreCase("access-control-allow-origin")) {
+                            && !k.equalsIgnoreCase("access-control-allow-origin")
+                            && !k.equalsIgnoreCase("set-cookie")) {
                             hdr.append(k).append(": ").append(v).append("\r\n");
                         }
                     }
@@ -477,7 +650,8 @@ final class SpiderProxyHttpServer implements AutoCloseable {
             targetPort = 0;
         }
         String targetPath = params.getOrDefault("_fnd_path", "/");
-        if (targetPort < 1 || targetPort > 65535 || targetPort == this.port || !targetPath.startsWith("/")) {
+        if (targetPort < 1024 || targetPort > 65535 || targetPort == this.port
+            || !targetPath.startsWith("/") || targetPath.contains("\r") || targetPath.contains("\n")) {
             try { sendJson(socket, 400, new JSONObject().put("error", "invalid-local-forward-target")); } catch (Exception ignored) { }
             return;
         }
@@ -487,14 +661,13 @@ final class SpiderProxyHttpServer implements AutoCloseable {
             URL targetUrl = new URL("http://127.0.0.1:" + targetPort + targetPath);
             conn = (HttpURLConnection) targetUrl.openConnection();
             conn.setRequestMethod(method);
-            // Do not rely on HttpURLConnection auto-redirect (it silently refuses HTTP -> HTTPS
-            // redirects and drops Location). Pass 3xx + rewritten Location straight to the player.
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(10_000);
             conn.setReadTimeout(60_000);
-            for (String h : new String[]{"range", "if-range", "user-agent", "referer", "origin", "accept", "accept-language", "cookie", "authorization"}) {
+            // Never forward Authorization header to local plugin servers.
+            for (String h : new String[]{"range", "if-range", "user-agent", "referer", "origin", "accept", "accept-language", "cookie"}) {
                 String v = reqHeaders.get(h);
-                if (v != null && !v.isEmpty()) conn.setRequestProperty(h, v);
+                if (v != null && !v.isEmpty()) conn.setRequestProperty(h, sanitizeHeaderValue(v));
             }
             int code = conn.getResponseCode();
             String reason = httpReasonPhrase(code);
@@ -503,17 +676,18 @@ final class SpiderProxyHttpServer implements AutoCloseable {
             StringBuilder hdr = new StringBuilder();
             hdr.append("HTTP/1.1 ").append(code).append(" ").append(reason).append("\r\n");
             String ct = conn.getContentType();
-            String effectiveCt = ct != null ? ct : "application/octet-stream";
+            String effectiveCt = sanitizeHeaderValue(ct != null && !ct.trim().isEmpty() ? ct : "application/octet-stream");
             hdr.append("Content-Type: ").append(effectiveCt).append("\r\n");
+            hdr.append("X-Content-Type-Options: nosniff\r\n");
             String rawLoc = conn.getHeaderField("Location");
             if (rawLoc != null && !rawLoc.trim().isEmpty()) {
-                String fixedLoc = rewriteRedirectLocation(rawLoc.trim(), targetPort, publicOrigin);
-                hdr.append("Location: ").append(fixedLoc.replaceAll("[\\r\\n]", "")).append("\r\n");
+                String fixedLoc = sanitizeHeaderValue(rewriteRedirectLocation(rawLoc.trim(), targetPort, publicOrigin));
+                hdr.append("Location: ").append(fixedLoc).append("\r\n");
             }
             for (String rh : new String[]{"Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Content-Disposition", "Cache-Control"}) {
                 String rv = conn.getHeaderField(rh);
                 if (rv != null && !rv.isEmpty()) {
-                    hdr.append(rh).append(": ").append(rv.replaceAll("[\\r\\n]", "")).append("\r\n");
+                    hdr.append(rh).append(": ").append(sanitizeHeaderValue(rv)).append("\r\n");
                 }
             }
             long len = conn.getContentLengthLong();
@@ -556,21 +730,18 @@ final class SpiderProxyHttpServer implements AutoCloseable {
     private String resolvePublicOrigin(Map<String, String> reqHeaders) {
         if (reqHeaders != null) {
             String hostHdr = reqHeaders.get("host");
-            if (hostHdr != null) {
-                String trimmed = hostHdr.trim();
-                if (!trimmed.isEmpty() && trimmed.matches("[A-Za-z0-9.\\-:\\[\\]]+")) {
-                    return "http://" + trimmed;
-                }
+            if (isAllowedHostHeader(hostHdr)) {
+                return "http://" + hostHdr.trim();
             }
         }
         String host = (lanHost != null && !lanHost.isEmpty()) ? lanHost : "127.0.0.1";
-        return "http://" + host + ":" + this.port;
+        return "http://" + host + ":" + serverSocket.getLocalPort();
     }
 
     private String rewriteRedirectLocation(String rawLocation, int currentTargetPort, String publicOrigin) {
         if (rawLocation == null || rawLocation.isEmpty()) return "";
         if (rawLocation.startsWith("/") && !rawLocation.startsWith("//")) {
-            if (currentTargetPort > 0 && currentTargetPort != this.port) {
+            if (currentTargetPort >= 1024 && currentTargetPort != this.port) {
                 return buildLocalForwardUrl(publicOrigin, currentTargetPort, rawLocation, false);
             }
             return rawLocation;
@@ -621,16 +792,16 @@ final class SpiderProxyHttpServer implements AutoCloseable {
         } catch (NumberFormatException e) {
             return "http://127.0.0.1:" + portStr + rawPathQ;
         }
-        if (p < 1 || p > 65535) {
+        if (p < 1024 || p > 65535) {
             return "http://127.0.0.1:" + portStr + rawPathQ;
         }
         String decodedPathQ = isXml ? rawPathQ.replace("&amp;", "&") : rawPathQ;
         if (p == this.port) {
             String rebuilt = publicOrigin + decodedPathQ;
             if ((decodedPathQ.startsWith("/proxy") || decodedPathQ.startsWith("/local-forward"))
-                && !decodedPathQ.contains("_fnd_token=")) {
+                && !decodedPathQ.contains("_fnd_ticket=")) {
                 String sep = decodedPathQ.contains("?") ? "&" : "?";
-                rebuilt = rebuilt + sep + "_fnd_token=" + urlEncodeUtf8(token);
+                rebuilt = rebuilt + sep + "_fnd_ticket=" + urlEncodeUtf8(streamTicket);
             }
             return isXml ? rebuilt.replace("&", "&amp;") : rebuilt;
         }
@@ -642,7 +813,7 @@ final class SpiderProxyHttpServer implements AutoCloseable {
         return publicOrigin
             + "/local-forward?_fnd_port=" + targetPort
             + sep + "_fnd_path=" + urlEncodeUtf8(targetPathAndQuery)
-            + sep + "_fnd_token=" + urlEncodeUtf8(token);
+            + sep + "_fnd_ticket=" + urlEncodeUtf8(streamTicket);
     }
 
     private static boolean isLikelyManifestMime(String mime) {
@@ -698,14 +869,11 @@ final class SpiderProxyHttpServer implements AutoCloseable {
             case 401: return "Unauthorized";
             case 403: return "Forbidden";
             case 404: return "Not Found";
+            case 405: return "Method Not Allowed";
             case 502: return "Bad Gateway";
+            case 503: return "Service Unavailable";
             default: return "OK";
         }
-    }
-
-    private static boolean isPrivateOrLoopback(InetAddress addr) {
-        if (addr == null) return false;
-        return addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress();
     }
 
     private static String selectLanIpv4() {
@@ -774,8 +942,9 @@ final class SpiderProxyHttpServer implements AutoCloseable {
     private static void sendJson(Socket socket, int status, JSONObject payload) throws IOException {
         byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
         OutputStream out = socket.getOutputStream();
-        String hdr = "HTTP/1.1 " + status + " OK\r\n"
+        String hdr = "HTTP/1.1 " + status + " " + httpReasonPhrase(status) + "\r\n"
             + "Content-Type: application/json; charset=utf-8\r\n"
+            + "X-Content-Type-Options: nosniff\r\n"
             + "Content-Length: " + bytes.length + "\r\n"
             + "Cache-Control: no-store\r\n"
             + "Connection: close\r\n\r\n";

@@ -172,10 +172,7 @@ pub fn normalize_smb_path(input: &str) -> Option<String> {
         let host = u.host_str()?;
         let mut parts = Vec::new();
         for seg in u.path().split('/').filter(|s| !s.is_empty()) {
-            let dec = url::form_urlencoded::parse(format!("k={seg}").as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_else(|| seg.to_string());
+            let dec = percent_decode_path(seg);
             let t = dec.trim();
             if t.is_empty() || t == "." || t == ".." || t.contains('\\') || t.contains('/') || t.contains('\0') {
                 return None;
@@ -252,6 +249,56 @@ fn parse_cue_time(ts: &str) -> Option<f64> {
     Some(mins * 60.0 + secs + frames / 75.0)
 }
 
+fn smb_host_lower(root: &str) -> Option<String> {
+    let norm = normalize_smb_path(root)?;
+    norm[2..].split('\\').next().map(|h| h.to_ascii_lowercase())
+}
+
+fn path_ci_key(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+}
+
+fn resolve_cue_audio_path(cue_dir: &Path, root: &Path, raw_file: &str) -> Option<PathBuf> {
+    let trimmed = raw_file.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    let root_canon = root.canonicalize().ok();
+    let check_candidate = |cand: PathBuf| -> Option<PathBuf> {
+        if !cand.is_file() {
+            return None;
+        }
+        if let (Some(ref rc), Ok(cc)) = (&root_canon, cand.canonicalize()) {
+            if !cc.starts_with(rc) {
+                return None;
+            }
+        }
+        Some(cand)
+    };
+    let direct = cue_dir.join(rel);
+    if let Some(ok) = check_candidate(direct.clone()) {
+        return Some(ok);
+    }
+    // Common CUE practice: FILE "disc.wav" WAVE while actual lossless file is .flac / .ape / .wv / .m4a
+    if let Some(stem) = direct.file_stem().and_then(|s| s.to_str()) {
+        for ext in ["flac", "ape", "wv", "m4a", "wav", "mp3"] {
+            let alt = cue_dir.join(format!("{stem}.{ext}"));
+            if let Some(ok) = check_candidate(alt) {
+                return Some(ok);
+            }
+        }
+    }
+    None
+}
+
 fn parse_cue_sheet(cue_path: &Path, root: &Path, source_id: &str) -> Vec<Value> {
     let Ok(bytes) = std::fs::read(cue_path) else {
         return Vec::new();
@@ -279,6 +326,23 @@ fn parse_cue_sheet(cue_path: &Path, root: &Path, source_id: &str) -> Vec<Value> 
         }
         line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")
     };
+    let extract_cue_file = |line: &str| -> String {
+        if let Some(a) = line.find('"') {
+            if let Some(b) = line[a + 1..].find('"') {
+                return line[a + 1..a + 1 + b].trim().to_string();
+            }
+        }
+        let mut tokens: Vec<&str> = line.split_whitespace().skip(1).collect();
+        if let Some(last) = tokens.last() {
+            if matches!(
+                last.to_ascii_uppercase().as_str(),
+                "WAVE" | "MP3" | "AIFF" | "BINARY" | "MOTOROLA"
+            ) {
+                tokens.pop();
+            }
+        }
+        tokens.join(" ")
+    };
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -287,7 +351,7 @@ fn parse_cue_sheet(cue_path: &Path, root: &Path, source_id: &str) -> Vec<Value> 
             if let Some(d) = cur.take() {
                 drafts.push(d);
             }
-            current_file = extract_quoted(line);
+            current_file = extract_cue_file(line);
         } else if upper.starts_with("TRACK ") && upper.contains("AUDIO") {
             if let Some(d) = cur.take() {
                 drafts.push(d);
@@ -332,23 +396,27 @@ fn parse_cue_sheet(cue_path: &Path, root: &Path, source_id: &str) -> Vec<Value> 
 
     let mut out = Vec::new();
     let cue_str = cue_path.to_string_lossy().into_owned();
+    let mut probed_cache: HashMap<String, (Option<f64>, Option<i64>)> = HashMap::new();
+    let parse_opts = lofty::config::ParseOptions::new().read_cover_art(false);
     for i in 0..drafts.len() {
         let d = &drafts[i];
-        if d.file.is_empty() {
+        let Some(audio_path) = resolve_cue_audio_path(cue_dir, root, &d.file) else {
             continue;
-        }
-        let audio_path = cue_dir.join(&d.file);
-        if !audio_path.is_file() {
-            continue;
-        }
+        };
+        let cache_key = path_ci_key(&audio_path);
+        let (file_dur, size) = *probed_cache.entry(cache_key).or_insert_with(|| {
+            let dur = Probe::open(&audio_path)
+                .ok()
+                .and_then(|p| p.options(parse_opts).read().ok())
+                .map(|t| t.properties().duration().as_secs_f64())
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let sz = std::fs::metadata(&audio_path).ok().map(|m| m.len() as i64);
+            (dur, sz)
+        });
         let next_start = drafts
             .get(i + 1)
             .filter(|n| n.file == d.file && n.start > d.start)
             .map(|n| n.start);
-        let file_dur = Probe::open(&audio_path)
-            .ok()
-            .and_then(|p| p.read().ok())
-            .map(|t| t.properties().duration().as_secs_f64());
         let end = next_start.or(file_dur);
         let dur = end.map(|e| (e - d.start).max(0.0));
         let rel = audio_path
@@ -362,7 +430,6 @@ fn parse_cue_sheet(cue_path: &Path, root: &Path, source_id: &str) -> Vec<Value> 
             .unwrap_or("FLAC")
             .to_ascii_uppercase();
         let id = sha256_hex(&format!("{source_id}\0{cue_str}\0{}", d.track_no))[..32].to_string();
-        let size = std::fs::metadata(&audio_path).ok().map(|m| m.len() as i64);
         out.push(json!({
             "id": id,
             "sourceId": source_id,
@@ -393,7 +460,8 @@ pub struct NativeMusicService {
     user_data_dir: PathBuf,
     resource_dir: PathBuf,
     transient_creds: Arc<Mutex<HashMap<String, MusicCreds>>>,
-    canceled_scans: Arc<Mutex<HashSet<String>>>,
+    scan_cancel_flags: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    active_scans: Arc<Mutex<HashSet<String>>>,
     sync_diagnostics: Arc<Mutex<Value>>,
 }
 
@@ -410,9 +478,64 @@ impl NativeMusicService {
             user_data_dir,
             resource_dir,
             transient_creds: Arc::new(Mutex::new(HashMap::new())),
-            canceled_scans: Arc::new(Mutex::new(HashSet::new())),
+            scan_cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            active_scans: Arc::new(Mutex::new(HashSet::new())),
             sync_diagnostics: Arc::new(Mutex::new(Value::Null)),
         }
+    }
+
+    pub fn is_smb_helper_available(&self) -> bool {
+        self.resolve_smb_helper_exe().is_some()
+    }
+
+    async fn resolve_stored_creds(&self, source: &Value, provided: Option<&Value>) -> MusicCreds {
+        let source_id = source.get("id").and_then(Value::as_str).unwrap_or("");
+        if let Some(c) = provided.filter(|v| v.is_object()) {
+            let parsed = MusicCreds::from_value(c);
+            if !parsed.is_empty() {
+                if !source_id.is_empty() {
+                    self.transient_creds
+                        .lock()
+                        .await
+                        .insert(source_id.to_string(), parsed.clone());
+                }
+                return parsed;
+            }
+        }
+        if !source_id.is_empty() {
+            if let Some(hit) = self.transient_creds.lock().await.get(source_id).cloned() {
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        }
+        // Transparently decrypt stored DPAPI credentials inside Rust host (never exposed to WebView).
+        if let Some(cred_ref) = source
+            .get("credentialRef")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(Some(cipher)) = self.db.get_setting(&format!("music.credential.{cred_ref}")) {
+                if !cipher.trim().is_empty() {
+                    if let Ok(mut plain) = crate::cred_migration::decrypt_secret(&cipher) {
+                        let parsed = serde_json::from_str::<Value>(&plain)
+                            .map(|v| MusicCreds::from_value(&v))
+                            .unwrap_or_default();
+                        unsafe {
+                            crate::cred_migration::zeroize_bytes(plain.as_bytes_mut());
+                        }
+                        if !parsed.is_empty() && !source_id.is_empty() {
+                            self.transient_creds
+                                .lock()
+                                .await
+                                .insert(source_id.to_string(), parsed.clone());
+                        }
+                        return parsed;
+                    }
+                }
+            }
+        }
+        MusicCreds::default()
     }
 
     pub async fn get_sync_diagnostics(&self) -> Value {
@@ -439,15 +562,16 @@ impl NativeMusicService {
             self.resource_dir.join("native").join("player-host").join("smb-helper.exe"),
             self.resource_dir.join("smb-helper.exe"),
         ];
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join("native").join("player-host").join("build").join("Release").join("smb-helper.exe"));
-            candidates.push(cwd.join("..").join("..").join("native").join("player-host").join("build").join("Release").join("smb-helper.exe"));
-        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("native").join("player-host").join("smb-helper.exe"));
                 candidates.push(dir.join("resources").join("native").join("player-host").join("smb-helper.exe"));
             }
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("native").join("player-host").join("build").join("Release").join("smb-helper.exe"));
+            candidates.push(cwd.join("..").join("..").join("native").join("player-host").join("build").join("Release").join("smb-helper.exe"));
         }
         candidates.into_iter().find(|p| p.is_file())
     }
@@ -460,6 +584,7 @@ impl NativeMusicService {
         for field in [action, share, creds.username.as_str(), creds.password.as_str()] {
             let b = field.as_bytes();
             if b.len() > 16384 || field.contains('\0') {
+                crate::cred_migration::zeroize_bytes(&mut payload);
                 return Err("SMB 参数无效".into());
             }
             payload.extend_from_slice(&(b.len() as u32).to_le_bytes());
@@ -467,7 +592,8 @@ impl NativeMusicService {
         }
 
         let mut cmd = Command::new(&exe);
-        cmd.stdin(Stdio::piped())
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -475,18 +601,24 @@ impl NativeMusicService {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|_| "无法启动 smb-helper.exe".to_string())?;
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(_) => {
+                crate::cred_migration::zeroize_bytes(&mut payload);
+                return Err("无法启动 smb-helper.exe".to_string());
+            }
+        };
 
         if let Some(mut stdin) = child.stdin.take() {
             let write_res = stdin.write_all(&payload).await;
             let _ = stdin.shutdown().await;
-            payload.fill(0);
+            crate::cred_migration::zeroize_bytes(&mut payload);
             if write_res.is_err() {
                 let _ = child.kill().await;
                 return Err("SMB 管道关闭".into());
             }
         } else {
-            payload.fill(0);
+            crate::cred_migration::zeroize_bytes(&mut payload);
         }
 
         let fut = async {
@@ -583,8 +715,26 @@ impl NativeMusicService {
         let id = uuid::Uuid::new_v4().to_string();
         let now = now_iso();
         let creds = MusicCreds::from_value(params);
+        let save_cred = params.get("saveCredential").and_then(Value::as_bool) != Some(false);
         let mut cred_ref: Option<String> = None;
-        if let Some(enc) = params.get("encryptedCredential").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let enc_to_store: Option<String> = params
+            .get("encryptedCredential")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                if save_cred && !creds.is_empty() {
+                    let mut plain = json!({ "username": creds.username, "password": creds.password }).to_string();
+                    let enc = crate::cred_migration::encrypt_secret(&plain).ok();
+                    unsafe {
+                        crate::cred_migration::zeroize_bytes(plain.as_bytes_mut());
+                    }
+                    enc
+                } else {
+                    None
+                }
+            });
+        if let Some(ref enc) = enc_to_store {
             let r = uuid::Uuid::new_v4().to_string();
             let _ = self.db.set_setting(&format!("music.credential.{r}"), enc, &now);
             cred_ref = Some(r);
@@ -659,7 +809,25 @@ impl NativeMusicService {
             return Err("网络音乐来源不存在".into());
         }
         let creds = MusicCreds::from_value(params);
-        let enc = params.get("encryptedCredential").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let save_cred = params.get("saveCredential").and_then(Value::as_bool) != Some(false);
+        let enc_owned: Option<String> = params
+            .get("encryptedCredential")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                if save_cred && !creds.is_empty() {
+                    let mut plain = json!({ "username": creds.username, "password": creds.password }).to_string();
+                    let enc = crate::cred_migration::encrypt_secret(&plain).ok();
+                    unsafe {
+                        crate::cred_migration::zeroize_bytes(plain.as_bytes_mut());
+                    }
+                    enc
+                } else {
+                    None
+                }
+            });
+        let enc = enc_owned.as_deref();
         let new_ref = enc.map(|_| {
             source
                 .get("credentialRef")
@@ -706,37 +874,16 @@ impl NativeMusicService {
         }))
     }
 
-    pub fn get_credential_cipher(&self, source_id: &str) -> Result<Value, String> {
-        let source = self
-            .db
-            .list_music_sources()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|s| s.get("id").and_then(Value::as_str) == Some(source_id));
-        let Some(cred_ref) = source
-            .as_ref()
-            .and_then(|s| s.get("credentialRef"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(Value::String(String::new()));
-        };
-        let val = self
-            .db
-            .get_setting(&format!("music.credential.{cred_ref}"))
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        Ok(Value::String(val))
-    }
-
     pub async fn resolve_smb_conflict(&self, root: &str) -> Result<Value, String> {
         let share = smb_share_root(root).ok_or_else(|| "无效的 SMB 共享路径".to_string())?;
+        let target_host = smb_host_lower(&share).ok_or_else(|| "无效的 SMB 主机名".to_string())?;
         let listed = self.run_smb_helper("list", &share, &MusicCreds::default()).await?;
         let mut unique = Vec::new();
         if let Some(arr) = listed.get("shares").and_then(Value::as_array) {
             for s in arr {
                 if let Some(r) = s.as_str().and_then(smb_share_root) {
-                    if !unique.contains(&r) {
+                    // Strictly disconnect only connections belonging to the target NAS host.
+                    if smb_host_lower(&r).as_deref() == Some(target_host.as_str()) && !unique.contains(&r) {
                         unique.push(r);
                     }
                 }
@@ -750,12 +897,19 @@ impl NativeMusicService {
         }
         Ok(json!({
             "ok": true,
-            "message": format!("已清理 {} 个目标服务器 SMB 连接，请重新添加或扫描。", unique.len())
+            "message": format!("已清理 {} 个目标服务器 ({target_host}) SMB 连接，请重新添加或扫描。", unique.len())
         }))
     }
 
     pub async fn cancel_scan(&self, source_id: &str) -> bool {
-        self.canceled_scans.lock().await.insert(source_id.to_string());
+        let flag = {
+            let mut map = self.scan_cancel_flags.lock().await;
+            Arc::clone(
+                map.entry(source_id.to_string())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            )
+        };
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
         true
     }
 
@@ -768,47 +922,72 @@ impl NativeMusicService {
             .into_iter()
             .find(|s| s.get("id").and_then(Value::as_str) == Some(source_id))
             .ok_or_else(|| "音乐来源不存在".to_string())?;
-        let creds = if let Some(c) = params.get("credentials").filter(|v| v.is_object()) {
-            let parsed = MusicCreds::from_value(c);
-            if !parsed.is_empty() {
-                self.transient_creds.lock().await.insert(source_id.to_string(), parsed.clone());
+        {
+            let mut active = self.active_scans.lock().await;
+            if !active.insert(source_id.to_string()) {
+                return Err("该音乐来源正在扫描中，请等待完成或先取消当前扫描。".into());
             }
-            parsed
-        } else {
-            self.transient_creds.lock().await.get(source_id).cloned().unwrap_or_default()
-        };
+        }
+        let creds = self.resolve_stored_creds(&source, params.get("credentials")).await;
         let kind = source.get("kind").and_then(Value::as_str).unwrap_or("local");
-        if kind == "webdav" {
-            return self.scan_webdav_source(&source, &creds).await;
-        }
-        if kind == "smb" {
+        let res = if kind == "webdav" {
+            self.scan_webdav_source(&source, &creds).await
+        } else if kind == "smb" {
             let root = source.get("root").and_then(Value::as_str).unwrap_or("");
-            let share = smb_share_root(root).ok_or_else(|| "无效的 SMB 共享路径".to_string())?;
-            let conn = self.run_smb_helper("connect", &share, &creds).await?;
-            let code = conn.get("errorCode").and_then(Value::as_i64).unwrap_or(0);
-            if code != 0 {
-                return Err(format!("[SMB_{code}] 无法连接 NAS 共享"));
+            match smb_share_root(root) {
+                None => Err("无效的 SMB 共享路径".to_string()),
+                Some(share) => match self.run_smb_helper("connect", &share, &creds).await {
+                    Err(e) => Err(e),
+                    Ok(conn) => {
+                        let code = conn.get("errorCode").and_then(Value::as_i64).unwrap_or(0);
+                        if code != 0 {
+                            Err(format!("[SMB_{code}] 无法连接 NAS 共享"))
+                        } else {
+                            self.scan_local_folder(&source).await
+                        }
+                    }
+                },
             }
-        }
-        self.scan_local_folder(&source).await
+        } else {
+            self.scan_local_folder(&source).await
+        };
+        self.active_scans.lock().await.remove(source_id);
+        res
     }
 
     async fn scan_local_folder(&self, source: &Value) -> Result<Value, String> {
         let source_id = source.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let root_str = source.get("root").and_then(Value::as_str).unwrap_or("").to_string();
-        self.canceled_scans.lock().await.remove(&source_id);
+        let cancel_flag = {
+            let mut map = self.scan_cancel_flags.lock().await;
+            let f = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            map.insert(source_id.clone(), Arc::clone(&f));
+            f
+        };
 
         let mut scanning = source.clone();
         scanning["scanState"] = Value::String("scanning".into());
         scanning["updatedAt"] = Value::String(now_iso());
         let _ = self.db.save_music_source(&scanning);
 
-        let canceled_ref = Arc::clone(&self.canceled_scans);
+        // Preload existing track metadata for incremental skip on unchanged (relativePath, size, modifiedAt).
+        let existing_by_rel: HashMap<String, Value> = self
+            .db
+            .list_music_tracks(Some(&source_id), None, MAX_SCAN_TRACKS as i64)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|t| {
+                let rel = t.get("relativePath").and_then(Value::as_str)?.to_string();
+                Some((rel, t))
+            })
+            .collect();
+
+        let cancel_c = Arc::clone(&cancel_flag);
         let sid_clone = source_id.clone();
         let (collected, truncated, canceled) = tokio::task::spawn_blocking(move || {
             let root_path = PathBuf::from(&root_str);
             let mut collected: Vec<Value> = Vec::new();
-            let mut cue_referenced_audio: HashSet<PathBuf> = HashSet::new();
+            let mut cue_referenced_audio: HashSet<String> = HashSet::new();
             let mut truncated = false;
             let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
             queue.push_back((root_path.clone(), 0));
@@ -823,7 +1002,7 @@ impl NativeMusicService {
                     }
                     break;
                 }
-                if canceled_ref.blocking_lock().contains(&sid_clone) {
+                if cancel_c.load(std::sync::atomic::Ordering::Relaxed) {
                     return (collected, truncated, true);
                 }
                 let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -857,10 +1036,13 @@ impl NativeMusicService {
                     truncated = true;
                     break;
                 }
+                if cancel_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (collected, truncated, true);
+                }
                 let tracks = parse_cue_sheet(&cue, &root_path, &sid_clone);
                 for t in tracks {
                     if let Some(p) = t.get("path").and_then(Value::as_str) {
-                        cue_referenced_audio.insert(PathBuf::from(p));
+                        cue_referenced_audio.insert(path_ci_key(Path::new(p)));
                     }
                     collected.push(t);
                     if collected.len() >= MAX_SCAN_TRACKS {
@@ -870,23 +1052,47 @@ impl NativeMusicService {
                 }
             }
 
+            let remaining_slots = MAX_SCAN_TRACKS.saturating_sub(collected.len());
+            let mut to_parse: Vec<PathBuf> = Vec::new();
             for file in all_audio_files {
-                if collected.len() >= MAX_SCAN_TRACKS {
+                if cue_referenced_audio.contains(&path_ci_key(&file)) {
+                    continue;
+                }
+                if to_parse.len() >= remaining_slots {
                     truncated = true;
                     break;
                 }
-                if canceled_ref.blocking_lock().contains(&sid_clone) {
-                    return (collected, truncated, true);
-                }
-                if cue_referenced_audio.contains(&file) {
-                    continue;
-                }
-                let Ok(meta_fs) = std::fs::metadata(&file) else { continue };
+                to_parse.push(file);
+            }
+
+            let parse_one = |file: &Path| -> Option<Value> {
+                let meta_fs = std::fs::metadata(file).ok()?;
+                let size_i64 = meta_fs.len() as i64;
                 let rel = file
                     .strip_prefix(&root_path)
-                    .unwrap_or(&file)
+                    .unwrap_or(file)
                     .to_string_lossy()
                     .into_owned();
+                let mtime_iso = meta_fs
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .and_then(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0))
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_else(now_iso);
+
+                // Incremental fast path: reuse cached metadata when file size & mtime are unchanged.
+                if let Some(prev) = existing_by_rel.get(&rel) {
+                    if prev.get("size").and_then(Value::as_i64) == Some(size_i64)
+                        && prev.get("modifiedAt").and_then(Value::as_str) == Some(mtime_iso.as_str())
+                    {
+                        let mut reused = prev.clone();
+                        reused["path"] = Value::String(file.to_string_lossy().into_owned());
+                        reused["available"] = Value::Bool(true);
+                        return Some(reused);
+                    }
+                }
+
                 let ext = file
                     .extension()
                     .and_then(|s| s.to_str())
@@ -905,7 +1111,8 @@ impl NativeMusicService {
                 let mut disc_number: Option<u32> = None;
                 let mut release_date: Option<String> = None;
 
-                if let Ok(tagged) = Probe::open(&file).and_then(|p| p.read()) {
+                let parse_opts = lofty::config::ParseOptions::new().read_cover_art(false);
+                if let Ok(tagged) = Probe::open(file).and_then(|p| p.options(parse_opts).read()) {
                     let dur = tagged.properties().duration().as_secs_f64();
                     if dur.is_finite() && dur > 0.0 {
                         duration = Some(dur);
@@ -929,14 +1136,6 @@ impl NativeMusicService {
                     }
                 }
 
-                let mtime_iso = meta_fs
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .and_then(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0))
-                    .map(|dt| dt.to_rfc3339())
-                    .unwrap_or_else(now_iso);
-
                 let id = sha256_hex(&format!("{sid_clone}\0{rel}"))[..32].to_string();
                 let mut row = json!({
                     "id": id,
@@ -948,7 +1147,7 @@ impl NativeMusicService {
                     "album": album,
                     "duration": duration,
                     "format": ext,
-                    "size": meta_fs.len() as i64,
+                    "size": size_i64,
                     "modifiedAt": mtime_iso,
                     "favorite": false,
                     "available": true
@@ -965,7 +1164,50 @@ impl NativeMusicService {
                 if let Some(rd) = release_date {
                     row["releaseDate"] = Value::String(rd);
                 }
-                collected.push(row);
+                Some(row)
+            };
+
+            if to_parse.len() >= 16 {
+                let workers = 4usize.min(to_parse.len());
+                let chunk_size = to_parse.len().div_ceil(workers);
+                let parsed_chunks: Vec<Vec<Value>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for slice in to_parse.chunks(chunk_size) {
+                        let cancel_w = &cancel_c;
+                        let parse_fn = &parse_one;
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::with_capacity(slice.len());
+                            for f in slice {
+                                if cancel_w.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break;
+                                }
+                                if let Some(row) = parse_fn(f) {
+                                    local.push(row);
+                                }
+                            }
+                            local
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+                if cancel_c.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (collected, truncated, true);
+                }
+                for mut chunk in parsed_chunks {
+                    collected.append(&mut chunk);
+                }
+            } else {
+                for f in &to_parse {
+                    if cancel_c.load(std::sync::atomic::Ordering::Relaxed) {
+                        return (collected, truncated, true);
+                    }
+                    if let Some(row) = parse_one(f) {
+                        collected.push(row);
+                    }
+                }
             }
 
             (collected, truncated, false)
@@ -974,8 +1216,12 @@ impl NativeMusicService {
         .map_err(|e| e.to_string())?;
 
         if !canceled {
-            self.db
-                .replace_music_tracks(&source_id, &collected, true)
+            let db_c = Arc::clone(&self.db);
+            let sid_w = source_id.clone();
+            let collected_w = collected.clone();
+            tokio::task::spawn_blocking(move || db_c.replace_music_tracks(&sid_w, &collected_w, true))
+                .await
+                .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
         }
         let done_at = now_iso();
@@ -1000,7 +1246,13 @@ impl NativeMusicService {
     async fn scan_webdav_source(&self, source: &Value, creds: &MusicCreds) -> Result<Value, String> {
         let source_id = source.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let root_str = source.get("root").and_then(Value::as_str).unwrap_or("");
-        self.canceled_scans.lock().await.remove(&source_id);
+        crate::ssrf_proxy::validate_outbound_url(root_str, false, None)?;
+        let cancel_flag = {
+            let mut map = self.scan_cancel_flags.lock().await;
+            let f = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            map.insert(source_id.clone(), Arc::clone(&f));
+            f
+        };
 
         let mut scanning = source.clone();
         scanning["scanState"] = Value::String("scanning".into());
@@ -1028,11 +1280,14 @@ impl NativeMusicService {
             if tracks.len() >= MAX_SCAN_TRACKS || seen.len() >= MAX_WEBDAV_DIRS {
                 break;
             }
-            if self.canceled_scans.lock().await.contains(&source_id) {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let key = dir_url.to_string();
-            if !seen.insert(key.clone()) {
+            let dir_norm_key = format!(
+                "{}/",
+                percent_decode_path(dir_url.path()).trim_end_matches('/')
+            );
+            if !seen.insert(dir_norm_key.clone()) {
                 continue;
             }
             let mut req = self
@@ -1053,7 +1308,10 @@ impl NativeMusicService {
             if !resp.status().is_success() && status != 207 {
                 return Err(format!("WebDAV PROPFIND 失败：HTTP {status}"));
             }
-            let xml = resp.text().await.map_err(|e| e.to_string())?;
+            let xml_bytes = crate::ssrf_proxy::read_response_capped(resp, 8 * 1024 * 1024)
+                .await
+                .map_err(|e| format!("WebDAV 响应超限或读取失败: {e}"))?;
+            let xml = String::from_utf8_lossy(&xml_bytes);
             let Ok(doc) = roxmltree::Document::parse(&xml) else {
                 continue;
             };
@@ -1071,11 +1329,14 @@ impl NativeMusicService {
                 if target.scheme() != root.scheme()
                     || target.host_str() != root.host_str()
                     || target.port_or_known_default() != root.port_or_known_default()
-                    || target.to_string() == key
                 {
                     continue;
                 }
                 let full_decoded = percent_decode_path(target.path());
+                let target_norm_dir = format!("{}/", full_decoded.trim_end_matches('/'));
+                if target_norm_dir == dir_norm_key {
+                    continue;
+                }
                 if !full_decoded.starts_with(&root_decoded_path) {
                     continue;
                 }
@@ -1091,7 +1352,7 @@ impl NativeMusicService {
                         let p = format!("{}/", target.path());
                         target.set_path(&p);
                     }
-                    if depth + 1 <= MAX_DIR_DEPTH && !seen.contains(target.as_str()) {
+                    if depth + 1 <= MAX_DIR_DEPTH && !seen.contains(&target_norm_dir) {
                         pending.push_back((target, depth + 1));
                     }
                     continue;
@@ -1143,10 +1404,14 @@ impl NativeMusicService {
             }
         }
 
-        let canceled = self.canceled_scans.lock().await.contains(&source_id);
-        if !tracks.is_empty() && !canceled {
-            self.db
-                .replace_music_tracks(&source_id, &tracks, true)
+        let canceled = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
+        if !canceled {
+            let db_c = Arc::clone(&self.db);
+            let sid_w = source_id.clone();
+            let tracks_w = tracks.clone();
+            tokio::task::spawn_blocking(move || db_c.replace_music_tracks(&sid_w, &tracks_w, true))
+                .await
+                .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
         }
         let done_at = now_iso();
@@ -1184,10 +1449,9 @@ impl NativeMusicService {
             .list_music_sources()
             .ok()
             .and_then(|list| list.into_iter().find(|s| s.get("id").and_then(Value::as_str) == Some(source_id)));
-        let creds = if let Some(c) = params.get("credentials").filter(|v| v.is_object()) {
-            MusicCreds::from_value(c)
-        } else {
-            self.transient_creds.lock().await.get(source_id).cloned().unwrap_or_default()
+        let creds = match &source {
+            Some(src) => self.resolve_stored_creds(src, params.get("credentials")).await,
+            None => MusicCreds::default(),
         };
         let mut url = track.get("path").and_then(Value::as_str).unwrap_or("").to_string();
         let mut headers = serde_json::Map::new();
@@ -1199,7 +1463,11 @@ impl NativeMusicService {
                 }
             } else if kind == "smb" {
                 if let Some(share) = src.get("root").and_then(Value::as_str).and_then(smb_share_root) {
-                    let _ = self.run_smb_helper("connect", &share, &creds).await;
+                    let conn = self.run_smb_helper("connect", &share, &creds).await?;
+                    let code = conn.get("errorCode").and_then(Value::as_i64).unwrap_or(0);
+                    if code != 0 {
+                        return Err(format!("[SMB_{code}] 无法连接 NAS 共享，请检查凭据或网络连接"));
+                    }
                 }
             }
         }
@@ -1222,6 +1490,25 @@ impl NativeMusicService {
         }))
     }
 
+    async fn load_stored_artwork_value(&self, setting_val: &str) -> Option<String> {
+        if let Some(fname) = setting_val.strip_prefix("artwork-file:") {
+            if fname.is_empty() || fname.contains(['/', '\\', '\0']) || fname.contains("..") {
+                return None;
+            }
+            let p = self.user_data_dir.join("artwork").join(fname);
+            let bytes = tokio::fs::read(&p).await.ok()?;
+            let mime = sniff_image_mime(&bytes)?;
+            return Some(format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            ));
+        }
+        if setting_val.starts_with("data:image/") {
+            return Some(setting_val.to_string());
+        }
+        None
+    }
+
     pub async fn choose_artwork(&self, params: &Value) -> Result<Value, String> {
         let file_path = params.get("filePath").and_then(Value::as_str).unwrap_or("").trim();
         if file_path.is_empty() {
@@ -1236,17 +1523,34 @@ impl NativeMusicService {
         let bytes = tokio::fs::read(file_path).await.map_err(|e| e.to_string())?;
         let mime = sniff_image_mime(&bytes)
             .ok_or_else(|| "不支持的图片格式，仅支持 JPG/PNG/WebP/GIF".to_string())?;
+        let ext = match mime {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "jpg",
+        };
+        let art_dir = self.user_data_dir.join("artwork");
+        let _ = tokio::fs::create_dir_all(&art_dir).await;
+        let fname = format!("{}.{ext}", &sha256_hex(&format!("{}:{}", file_path, bytes.len()))[..32]);
+        let stored_ref = if tokio::fs::write(art_dir.join(&fname), &bytes).await.is_ok() {
+            format!("artwork-file:{fname}")
+        } else {
+            format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            )
+        };
         let data_url = format!(
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&bytes)
         );
         let now = now_iso();
         if let Some(tid) = params.get("trackId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            let _ = self.db.set_setting(&format!("music.track.artwork.{tid}"), &data_url, &now);
+            let _ = self.db.set_setting(&format!("music.track.artwork.{tid}"), &stored_ref, &now);
         } else if let Some(artist) = params.get("artist").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             let _ = self
                 .db
-                .set_setting(&format!("music.artist.artwork.{}", sha256_hex(artist)), &data_url, &now);
+                .set_setting(&format!("music.artist.artwork.{}", sha256_hex(artist)), &stored_ref, &now);
         }
         Ok(Value::String(data_url))
     }
@@ -1258,8 +1562,8 @@ impl NativeMusicService {
         }
         let key = format!("music.artist.artwork.{}", sha256_hex(clean));
         if let Ok(Some(manual)) = self.db.get_setting(&key) {
-            if !manual.is_empty() {
-                return Ok(json!({ "url": manual, "provider": "用户指定" }));
+            if let Some(data_url) = self.load_stored_artwork_value(&manual).await {
+                return Ok(json!({ "url": data_url, "provider": "用户指定" }));
             }
         }
         Ok(self
@@ -1273,8 +1577,8 @@ impl NativeMusicService {
             return Ok(Value::Null);
         };
         if let Ok(Some(manual)) = self.db.get_setting(&format!("music.track.artwork.{track_id}")) {
-            if !manual.is_empty() {
-                return Ok(Value::String(manual));
+            if let Some(data_url) = self.load_stored_artwork_value(&manual).await {
+                return Ok(Value::String(data_url));
             }
         }
         let path_str = track.get("path").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1288,15 +1592,13 @@ impl NativeMusicService {
                     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
                         if let Some(pic) = tag.pictures().first() {
                             if !pic.data().is_empty() && pic.data().len() <= 8 * 1024 * 1024 {
-                                let mime = pic
-                                    .mime_type()
-                                    .map(|m| m.as_str())
-                                    .or_else(|| sniff_image_mime(pic.data()))
-                                    .unwrap_or("image/jpeg");
-                                return Some(format!(
-                                    "data:{mime};base64,{}",
-                                    base64::engine::general_purpose::STANDARD.encode(pic.data())
-                                ));
+                                // Strictly sniff magic bytes; never trust untrusted embedded pic.mime_type().
+                                if let Some(mime) = sniff_image_mime(pic.data()) {
+                                    return Some(format!(
+                                        "data:{mime};base64,{}",
+                                        base64::engine::general_purpose::STANDARD.encode(pic.data())
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1463,14 +1765,15 @@ impl NativeMusicService {
         if clean.is_empty() {
             return None;
         }
+        let safe_entity = if entity == "musicArtist" { "album" } else { "song" };
         let sub = if entity == "musicArtist" { "artist" } else { "artwork" };
         let path = self.online_cache_path(sub, &format!("{entity}\0{clean}"));
         if let Some(cached) = self.read_online_cache(&path).await {
             return if cached.is_null() { None } else { Some(cached) };
         }
         let encoded: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
-        let url = format!("https://itunes.apple.com/search?term={encoded}&entity=song&limit=5");
-        let resp = self
+        let url = format!("https://itunes.apple.com/search?term={encoded}&entity={safe_entity}&limit=5");
+        let resp = match self
             .http
             .get(&url)
             .header("User-Agent", concat!("Free-New-Desk/", env!("CARGO_PKG_VERSION")))
@@ -1478,25 +1781,42 @@ impl NativeMusicService {
             .timeout(Duration::from_secs(8))
             .send()
             .await
-            .ok()?;
-        if !resp.status().is_success() {
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                self.write_online_cache(&path, &Value::Null, 1800).await;
+                return None;
+            }
+        };
+        let payload_bytes = crate::ssrf_proxy::read_response_capped(resp, 1024 * 1024).await.ok()?;
+        let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
+        let Some(art100) = payload
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find_map(|r| r.get("artworkUrl100").and_then(Value::as_str)))
+        else {
+            self.write_online_cache(&path, &Value::Null, 3600).await;
+            return None;
+        };
+        let art600 = art100.replace("100x100bb", "600x600bb");
+        let parsed_art = url::Url::parse(&art600).ok()?;
+        let host_ok = parsed_art.scheme() == "https"
+            && parsed_art
+                .host_str()
+                .map(|h| {
+                    let hl = h.to_ascii_lowercase();
+                    hl == "mzstatic.com" || hl.ends_with(".mzstatic.com")
+                })
+                .unwrap_or(false);
+        if !host_ok {
             return None;
         }
-        let payload: Value = resp.json().await.ok()?;
-        let art100 = payload
-            .get("results")
-            .and_then(Value::as_array)?
-            .iter()
-            .find_map(|r| r.get("artworkUrl100").and_then(Value::as_str))?;
-        let art600 = art100.replace("100x100bb", "600x600bb");
         let img_resp = self.http.get(&art600).timeout(Duration::from_secs(8)).send().await.ok()?;
         if !img_resp.status().is_success() {
+            self.write_online_cache(&path, &Value::Null, 1800).await;
             return None;
         }
-        let bytes = img_resp.bytes().await.ok()?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return None;
-        }
+        let bytes = crate::ssrf_proxy::read_response_capped(img_resp, 4 * 1024 * 1024).await.ok()?;
         let mime = sniff_image_mime(&bytes)?;
         let out = json!({
             "url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)),

@@ -107,7 +107,7 @@ const favoriteKeys = computed(() => new Set(favorites.value.map((item) => item.l
 const allChannels = computed(() => groups.value.find((group) => group.name === groupName.value)?.channels ?? groups.value.flatMap((group) => group.channels));
 const customOrderIndex = computed(() => new Map(customOrder.value.map((id, index) => [id, index])));
 const favoriteCountInSource = computed(() => allChannels.value.filter((ch) => favoriteKeys.value.has(sourceId.value + '\u0000' + ch.id)).length);
-const channels = computed(() => {
+const filteredChannels = computed(() => {
   const term = channelQuery.value.trim().toLowerCase();
   let values = (showFavorites.value ? allChannels.value.filter((channel) => favoriteKeys.value.has(sourceId.value + '\u0000' + channel.id)) : allChannels.value).filter(
     (channel) => !term || channel.name.toLowerCase().includes(term) || channel.group.toLowerCase().includes(term),
@@ -116,8 +116,9 @@ const channels = computed(() => {
   if (channelSort.value === 'number')
     values = [...values].sort((a, b) => (Number(a.id.match(/\d+/)?.[0]) || 999999) - (Number(b.id.match(/\d+/)?.[0]) || 999999));
   if (channelSort.value === 'custom') values = [...values].sort((a, b) => (customOrderIndex.value.get(a.id) ?? 999999) - (customOrderIndex.value.get(b.id) ?? 999999));
-  return values.slice(0, visibleLimit.value);
+  return values;
 });
+const channels = computed(() => filteredChannels.value.slice(0, visibleLimit.value));
 
 const channelList = ref<HTMLElement | null>(null);
 const listHeight = ref(520);
@@ -790,7 +791,7 @@ onBeforeUnmount(() => {
     <header class="lv-head">
       <div>
         <h1>直播</h1>
-        <p>黄金三段直播台：频道目录、预览与直达多线路测速、EPG 节目预约一屏协同。</p>
+        <p>浏览直播频道目录，支持页内预览、多线路测速与 EPG 节目预约。</p>
       </div>
       <div class="lv-head-actions">
         <select v-model="sourceId" class="lv-input lv-source-select" aria-label="选择直播源" @change="changeLiveSource">
@@ -802,7 +803,7 @@ onBeforeUnmount(() => {
         </button>
         <button class="lv-btn lv-btn-sm" :disabled="!sourceId" @click="refreshEpg">刷新 EPG</button>
         <label class="lv-switch-wrap" @click.prevent="toggleFallback">
-          <button type="button" class="lv-switch" :class="{ on: fallbackEnabled }" :aria-pressed="fallbackEnabled"><i /></button>
+          <button type="button" class="lv-switch" :class="{ on: fallbackEnabled }" :aria-pressed="fallbackEnabled" aria-label="断流自动换线"><i /></button>
           <span>断流自动换线</span>
         </label>
         <RouterLink class="lv-btn lv-btn-primary lv-btn-sm" to="/sources">管理来源</RouterLink>
@@ -836,7 +837,7 @@ onBeforeUnmount(() => {
           <div class="lv-pane-row">
             <div class="lv-search-wrap">
               <AppIcon name="nav-search" :size="13" />
-              <input v-model="channelInput" maxlength="100" placeholder="搜索频道…" aria-label="搜索直播频道" @input="scheduleChannelSearch" />
+              <input v-model="channelInput" maxlength="100" placeholder="搜索频道…" aria-label="搜索直播频道" data-search-input @input="scheduleChannelSearch" />
             </div>
             <select v-model="channelSort" class="lv-input lv-input-xs" aria-label="频道排序" @change="updateLiveView">
               <option value="default">默认</option>
@@ -887,7 +888,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div :style="{ height: virtualBottom + 'px' }" />
-          <button v-if="channels.length < allChannels.length" class="lv-more-btn" @click="visibleLimit += 200">加载更多频道</button>
+          <button v-if="channels.length < filteredChannels.length" class="lv-more-btn" @click="visibleLimit += 200">加载更多频道</button>
           <div v-if="channels.length === 0" class="lv-empty compact">当前没有匹配频道。</div>
         </div>
       </aside>
@@ -940,11 +941,11 @@ onBeforeUnmount(() => {
           <div class="lv-sc-head">
             <div>
               <h3>多线路直达切换<template v-if="selected">（{{ routeCount(selected) }} 条）</template></h3>
-              <small>单行横排不折行，支持并发测速与自动优选</small>
+              <small>支持并发测速、断流自动换线与一键优选线路</small>
             </div>
             <div v-if="selected" class="lv-sc-actions">
               <label class="lv-switch-wrap" @click.prevent="toggleAutoSpeed">
-                <button type="button" class="lv-switch" :class="{ on: autoSpeed }" :aria-pressed="autoSpeed"><i /></button>
+                <button type="button" class="lv-switch" :class="{ on: autoSpeed }" :aria-pressed="autoSpeed" aria-label="每分钟自动测速"><i /></button>
                 <span>每分钟测速</span>
               </label>
               <button class="lv-btn lv-btn-sm" :disabled="speedLoading" @click="testSpeed(selected)">

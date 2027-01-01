@@ -1,7 +1,10 @@
 use crate::db::{now_iso, AppDatabase};
 use crate::native_vod;
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -9,11 +12,33 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+type HmacSha256 = Hmac<Sha256>;
+const STREAM_TICKET_CONTEXT: &[u8] = b"fnd-stream-ticket-v1";
+
 #[derive(Debug, Clone)]
 pub struct CompanionConfig {
     pub enabled: bool,
     pub endpoint: String,
     pub token: String,
+}
+
+pub fn derive_stream_ticket(master_token: &str) -> String {
+    let trimmed = master_token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut mac) = HmacSha256::new_from_slice(trimmed.as_bytes()) else {
+        return String::new();
+    };
+    mac.update(STREAM_TICKET_CONTEXT);
+    let digest = mac.finalize().into_bytes();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+impl CompanionConfig {
+    pub fn stream_ticket(&self) -> String {
+        derive_stream_ticket(&self.token)
+    }
 }
 
 pub struct NativeCompanionService {
@@ -139,7 +164,7 @@ pub fn rewrite_companion_proxy_url(
     if endpoint.is_empty() {
         return value.to_string();
     }
-    let token = cfg.token.trim();
+    let ticket = cfg.stream_ticket();
     let hint_lower = format_hint.to_ascii_lowercase();
     let ext_suffix = if hint_lower.contains("dash") || hint_lower.contains("mpd") {
         "/stream.mpd"
@@ -153,25 +178,25 @@ pub fn rewrite_companion_proxy_url(
         let query = value[8..].trim_start_matches('?');
         let sep = if query.is_empty() { "" } else { "&" };
         return format!(
-            "{endpoint}/proxy{ext_suffix}?{query}{sep}_fnd_source={}&_fnd_token={}",
+            "{endpoint}/proxy{ext_suffix}?{query}{sep}_fnd_source={}&_fnd_ticket={}",
             encode_uri_component(source_id),
-            encode_uri_component(token)
+            encode_uri_component(&ticket)
         );
     }
     if let Some(cap) = local_proxy_re().captures(value) {
         let query = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         let sep = if query.is_empty() { "" } else { "&" };
         return format!(
-            "{endpoint}/proxy{ext_suffix}?{query}{sep}_fnd_source={}&_fnd_token={}",
+            "{endpoint}/proxy{ext_suffix}?{query}{sep}_fnd_source={}&_fnd_ticket={}",
             encode_uri_component(source_id),
-            encode_uri_component(token)
+            encode_uri_component(&ticket)
         );
     }
     if let Some(cap) = local_loopback_forward_re().captures(value) {
         let port = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         let path_q = cap.get(2).map(|m| m.as_str()).unwrap_or("/");
         if let Ok(port_num) = port.parse::<u16>() {
-            if port_num > 0 {
+            if port_num >= 1024 {
                 let endpoint_port = url::Url::parse(&endpoint)
                     .ok()
                     .and_then(|u| u.port_or_known_default())
@@ -180,17 +205,17 @@ pub fn rewrite_companion_proxy_url(
                 if port_num == endpoint_port
                     && (path_q.starts_with("/local-forward") || path_q.starts_with("/proxy"))
                 {
-                    if path_q.contains("_fnd_token=") {
+                    if path_q.contains("_fnd_ticket=") {
                         return format!("{endpoint}{path_q}");
                     }
                     let sep = if path_q.contains('?') { "&" } else { "?" };
-                    return format!("{endpoint}{path_q}{sep}_fnd_token={}", encode_uri_component(token));
+                    return format!("{endpoint}{path_q}{sep}_fnd_ticket={}", encode_uri_component(&ticket));
                 }
                 return format!(
-                    "{endpoint}/local-forward{ext_suffix}?_fnd_port={}&_fnd_path={}&_fnd_token={}",
+                    "{endpoint}/local-forward{ext_suffix}?_fnd_port={}&_fnd_path={}&_fnd_ticket={}",
                     encode_uri_component(port),
                     encode_uri_component(path_q),
-                    encode_uri_component(token)
+                    encode_uri_component(&ticket)
                 );
             }
         }
@@ -838,11 +863,15 @@ impl NativeCompanionService {
         if online.is_empty() {
             return Err("未检测到已授权的 USB 真机或安卓模拟器（请确认已开启 USB 调试并允许本机调试）".into());
         }
-        let serial = serial_opt
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| online[0].clone());
+        let serial = match serial_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                if s.starts_with('-') || !online.iter().any(|x| x == s) {
+                    return Err("指定的 ADB 设备序列号不在当前在线设备列表中".into());
+                }
+                s.to_string()
+            }
+            None => online[0].clone(),
+        };
         let (code, stdout, stderr) = Self::run_cmd(&adb, &["-s", &serial, "forward", "tcp:18765", "tcp:18765"], 10_000).await?;
         if code != 0 {
             let msg = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
@@ -871,11 +900,15 @@ impl NativeCompanionService {
         if online.is_empty() {
             return Err("未检测到已授权的 Android 设备或模拟器".into());
         }
-        let serial = serial_opt
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| online[0].clone());
+        let serial = match serial_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                if s.starts_with('-') || !online.iter().any(|x| x == s) {
+                    return Err("指定的 ADB 设备序列号不在当前在线设备列表中".into());
+                }
+                s.to_string()
+            }
+            None => online[0].clone(),
+        };
         let apk = self.find_apk_path();
         if !apk.is_file() {
             return Err(format!("未找到伴侣安装包：{}", apk.display()));
@@ -1400,17 +1433,31 @@ mod tests {
             endpoint: "http://127.0.0.1:18765".into(),
             token: "tok123".into(),
         };
+        let ticket = cfg.stream_ticket();
+        assert!(!ticket.is_empty());
+        assert_ne!(ticket, "tok123");
+
         let emu_fwd = rewrite_companion_proxy_url("http://10.0.2.15:2626/p/abc?k=1", &cfg, "Xfdh", "");
         assert!(emu_fwd.starts_with("http://127.0.0.1:18765/local-forward?_fnd_port=2626&"));
         assert!(emu_fwd.contains("_fnd_path=%2Fp%2Fabc%3Fk%3D1"));
-        assert!(emu_fwd.contains("_fnd_token=tok123"));
+        assert!(emu_fwd.contains(&format!("_fnd_ticket={ticket}")));
+        assert!(!emu_fwd.contains("tok123"));
 
         let emu_proxy = rewrite_companion_proxy_url("http://10.0.2.15:18765/proxy?do=Xxxg&id=1", &cfg, "Xxxg", "application/dash+xml");
         assert!(emu_proxy.starts_with("http://127.0.0.1:18765/proxy/stream.mpd?do=Xxxg&id=1&"));
         assert!(emu_proxy.contains("_fnd_source=Xxxg"));
-        assert!(emu_proxy.contains("_fnd_token=tok123"));
+        assert!(emu_proxy.contains(&format!("_fnd_ticket={ticket}")));
+        assert!(!emu_proxy.contains("tok123"));
 
-        let already = rewrite_companion_proxy_url("http://127.0.0.1:18765/local-forward?_fnd_port=2525&_fnd_path=%2Fhg&_fnd_token=tok123", &cfg, "Xxxg", "");
-        assert_eq!(already, "http://127.0.0.1:18765/local-forward?_fnd_port=2525&_fnd_path=%2Fhg&_fnd_token=tok123");
+        let already = rewrite_companion_proxy_url(
+            &format!("http://127.0.0.1:18765/local-forward?_fnd_port=2525&_fnd_path=%2Fhg&_fnd_ticket={ticket}"),
+            &cfg,
+            "Xxxg",
+            "",
+        );
+        assert_eq!(
+            already,
+            format!("http://127.0.0.1:18765/local-forward?_fnd_port=2525&_fnd_path=%2Fhg&_fnd_ticket={ticket}")
+        );
     }
 }

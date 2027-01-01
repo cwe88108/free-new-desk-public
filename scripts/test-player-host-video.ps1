@@ -37,7 +37,7 @@ function Wait-Eof([string]$LoadId,[int]$TimeoutSeconds){
   throw "Expected natural EOF for load $LoadId, observed $($state|ConvertTo-Json -Compress)"
 }
 
-$process=Start-Process -FilePath $exe -ArgumentList @('--pipe',$pipe,'--test-audio-output','null') -PassThru -WindowStyle Hidden
+$process=Start-Process -FilePath $exe -ArgumentList @('--pipe',$pipe,'--parent-pid',"$PID",'--test-audio-output','null') -PassThru -WindowStyle Hidden
 try{
   $mediaUri=([Uri]$video).AbsoluteUri
   $live=(Invoke-Player @{id='live-load';method='player.load';params=@{url=$mediaUri;profile='live'}}).result

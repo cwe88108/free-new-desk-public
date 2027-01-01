@@ -12,7 +12,7 @@
   --nav-active:var(--accent-soft);
   --nav-active-text:var(--accent-strong);
   --nav-hover:var(--surface-2);
-  --nav-art:url('./assets/autumn-masthead-raw.jpg');
+  --nav-art:var(--masthead-art);
   --nav-art-position:84% 58%;
   --masthead:#fbf9f4;
   --masthead-art:url('./assets/autumn-masthead.jpg');
@@ -42,7 +42,7 @@
   --nav-fill:linear-gradient(180deg,#e7f1e7 0%,#dfebe0 100%);
   --nav-active:#d5e8d6;--nav-active-text:#1b4d2b;--nav-hover:#dce9dd;
   --nav-marker:#2e6f40;--nav-swatch:#2e6f40;
-  --nav-art:url('./assets/spring-masthead-raw.jpg');
+  --nav-art:var(--masthead-art);
   --nav-art-position:88% 54%;
   --masthead:#fafdf9;
   --masthead-art:url('./assets/spring-masthead.jpg');

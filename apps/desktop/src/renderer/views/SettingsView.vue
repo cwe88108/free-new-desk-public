@@ -3,6 +3,7 @@ import { computed,nextTick,onBeforeUnmount,onMounted,ref,watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { ACCENTS, SEASONS, appearance, saveAppearance } from '../appearance';
 import AppIcon from '../components/AppIcon.vue';
+import { setNativeSurfaceOccluded } from '../native-surface';
 import type { ProgramReservation } from '@free-new-desk/contracts';
 
 type CacheStats={bytes:number;files:number;maxBytes:number;namespaces:Array<{namespace:string;bytes:number;files:number}>};
@@ -136,11 +137,10 @@ const filteredEvents=computed(()=>events.value.filter(item=>(item.level+' '+item
 const lastCheck=computed(()=>settings.value['update.lastCheck']?new Date(settings.value['update.lastCheck']).toLocaleString():'尚未检查');
 const versionEntries=computed(()=>[
   {k:'应用版本',v:info.value?.version},
-  {k:'Source Engine',v:diagnostics.value.sourceEngineVersion},
+  {k:'桌面宿主',v:diagnostics.value.runtime??'Tauri 2 (WebView2)'},
+  {k:'原生核心',v:diagnostics.value.sourceEngineVersion??'Pure Rust + QuickJS-NG'},
   {k:'JVM Spider Host',v:diagnostics.value.jvmSpiderHostVersion},
   {k:'Plugin SDK',v:diagnostics.value.pluginSdkVersion},
-  {k:'运行时',v:diagnostics.value.electron},
-  {k:'Node',v:diagnostics.value.node},
   {k:'数据库',v:'Schema '+(diagnostics.value.databaseVersion??'—')},
   {k:'Windows',v:diagnostics.value.windowsBuild}
 ]);
@@ -171,14 +171,16 @@ function reservationState(item:ProgramReservation){const start=Date.parse(item.s
 async function removeReservation(id:string){try{const ok=await window.desktop.reservation.remove(id);if(!ok)throw new Error('预约不存在或删除未确认');reservations.value=await window.desktop.reservation.list();message.value='预约已删除';}catch(error){message.value='删除预约失败：'+(error instanceof Error?error.message:String(error));}}
 function dialogEscape(event:KeyboardEvent){if(event.key==='Escape'&&selectedEvent.value)selectedEvent.value=null;}
 
+watch(selectedEvent,(value)=>{setNativeSurfaceOccluded('settings-event-dialog',Boolean(value));});
 onMounted(async()=>{
   window.addEventListener('keydown',dialogEscape);
   await Promise.all([load(),loadCompanion()]);
   if(route.query.section==='update'){await nextTick();scrollToSection('sec-update');}
   if(route.query.section==='companion'){await nextTick();scrollToSection('sec-companion');}
-  if(route.query.section==='diagnostics'){await nextTick();scrollToSection('sec-reservations');}
+  if(route.query.section==='reservations'){await nextTick();scrollToSection('sec-reservations');}
+  if(route.query.section==='diagnostics'){await nextTick();scrollToSection('sec-diagnostics');}
 });
-onBeforeUnmount(()=>{stopLocalInstallPoll();window.removeEventListener('keydown',dialogEscape);});
+onBeforeUnmount(()=>{stopLocalInstallPoll();setNativeSurfaceOccluded('settings-event-dialog',false);window.removeEventListener('keydown',dialogEscape);});
 </script>
 
 <template>
@@ -290,11 +292,11 @@ onBeforeUnmount(()=>{stopLocalInstallPoll();window.removeEventListener('keydown'
             </div>
             <div class="setting-row">
               <div class="sr-label"><strong>播完自动下一集</strong><small>当前剧集播放结束自动接续下一集</small></div>
-              <button type="button" class="switch" role="switch" :aria-checked="autoNext" :class="{on:autoNext}" @click="saveAutoNext"><i/></button>
+              <button type="button" class="switch" role="switch" :aria-checked="autoNext" aria-label="播完自动下一集" :class="{on:autoNext}" @click="saveAutoNext"><i/></button>
             </div>
             <div class="setting-row">
               <div class="sr-label"><strong>直播失败自动切换线路</strong><small>断流或超时时自动顺延备选源</small></div>
-              <button type="button" class="switch" role="switch" :aria-checked="liveAutoFallback" :class="{on:liveAutoFallback}" @click="saveLiveFallback"><i/></button>
+              <button type="button" class="switch" role="switch" :aria-checked="liveAutoFallback" aria-label="直播失败自动切换线路" :class="{on:liveAutoFallback}" @click="saveLiveFallback"><i/></button>
             </div>
           </div>
         </article>
@@ -427,7 +429,7 @@ onBeforeUnmount(()=>{stopLocalInstallPoll();window.removeEventListener('keydown'
           <div class="sc-body">
             <div class="setting-row compact-row">
               <div class="sr-label"><strong>启用 Android Companion 运行 T3_JAR 点播源</strong></div>
-              <button type="button" class="switch" role="switch" :aria-checked="companionEnabled" :class="{on:companionEnabled}" @click="companionEnabled=!companionEnabled"><i/></button>
+              <button type="button" class="switch" role="switch" :aria-checked="companionEnabled" aria-label="启用 Android Companion 运行 T3_JAR 点播源" :class="{on:companionEnabled}" @click="companionEnabled=!companionEnabled"><i/></button>
             </div>
 
             <!-- 本机无头安卓引擎升级面板（与 V2 概念图 1:1 对应） -->
@@ -646,7 +648,7 @@ onBeforeUnmount(()=>{stopLocalInstallPoll();window.removeEventListener('keydown'
           </div>
         </article>
 
-        <article class="card diagnostic-events">
+        <article id="sec-diagnostics" class="card diagnostic-events">
           <div class="sc-head">
             <div class="sc-head-title"><h2>诊断事件</h2><small>最近运行记录</small></div>
             <div class="event-head-ctrls">

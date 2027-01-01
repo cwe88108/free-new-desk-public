@@ -221,12 +221,12 @@ onMounted(reload);
     <header class="hs-head">
       <div>
         <h1>观看历史</h1>
-        <p>移除与首条重复的冗余右侧栏，采用规范 6 列带表头时间线与单行不撑爆操作列。</p>
+        <p>按时间线查看观看记录，支持断点续播、条件筛选与批量清理。</p>
       </div>
       <div class="hs-head-actions">
         <div class="hs-search-wrap">
           <AppIcon name="nav-search" :size="14" />
-          <input v-model="query" maxlength="100" placeholder="按片名或来源筛选历史…" aria-label="搜索播放历史" />
+          <input v-model="query" maxlength="100" placeholder="按片名或来源筛选历史…" aria-label="搜索播放历史" data-search-input />
         </div>
         <select v-model="source" class="hs-input" aria-label="历史来源筛选">
           <option value="all">全部来源</option>

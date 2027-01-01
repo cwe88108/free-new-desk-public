@@ -15,7 +15,7 @@ function Wait-Loaded([string]$LoadId,[int]$TimeoutMs=30000){
  while([DateTime]::UtcNow -lt $deadline){$state=(Invoke-Player @{id='switch-status';method='player.query';params=@{query='load-status'}}).result;if($state.loadId -eq $LoadId){if($state.status -eq 'loaded'){return};if($state.status -eq 'failed'){throw "Load failed: $($state.error)"}};Start-Sleep -Milliseconds 50}
  throw "Timed out waiting for final switch $LoadId"
 }
-$process=Start-Process -FilePath $exe -ArgumentList @('--pipe',$pipe,'--test-audio-output','null') -PassThru -WindowStyle Hidden
+$process=Start-Process -FilePath $exe -ArgumentList @('--pipe',$pipe,'--parent-pid',"$PID",'--test-audio-output','null') -PassThru -WindowStyle Hidden
 try{
  [void](Invoke-Player @{id='stress-ping';method='player.ping';params=@{}})
  $mediaUri=([Uri]$video).AbsoluteUri

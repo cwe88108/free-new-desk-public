@@ -296,7 +296,7 @@ async function setCompatibilitySources(compatible:boolean,enabled:boolean,label:
         <div class="table-toolbar">
           <div class="input-wrap">
             <AppIcon name="nav-search" :size="14"/>
-            <input v-model="sourceSearch" type="search" placeholder="筛选来源名称或地址…" aria-label="筛选来源名称或地址"/>
+            <input v-model="sourceSearch" type="search" placeholder="筛选来源名称或地址…" aria-label="筛选来源名称或地址" data-search-input/>
           </div>
           <div v-if="workspaceTab==='compat'" class="filter-chips">
             <button class="fchip" :class="{active:compatibilityFilter==='all'}" @click="compatibilityFilter='all'">全部</button>
@@ -308,7 +308,7 @@ async function setCompatibilitySources(compatible:boolean,enabled:boolean,label:
           </div>
           <div class="toolbar-right">
             <label class="toggle-inline">
-              <button type="button" class="switch" role="switch" :aria-checked="onlyUnhealthy" :class="{on:onlyUnhealthy}" @click="onlyUnhealthy=!onlyUnhealthy"><i/></button>
+              <button type="button" class="switch" role="switch" :aria-checked="onlyUnhealthy" aria-label="仅看异常来源" :class="{on:onlyUnhealthy}" @click="onlyUnhealthy=!onlyUnhealthy"><i/></button>
               <span>仅看异常</span>
             </label>
           </div>
@@ -455,7 +455,7 @@ async function setCompatibilitySources(compatible:boolean,enabled:boolean,label:
                       </div>
                     </td>
                     <td class="src-sub">{{source.epg?'已配置':'—'}}</td>
-                    <td><button type="button" class="switch" role="switch" :aria-checked="source.enabled" :class="{on:source.enabled}" @click="toggleLive(source)"><i/></button></td>
+                    <td><button type="button" class="switch" role="switch" :aria-checked="source.enabled" :aria-label="'启用状态：'+source.name" :class="{on:source.enabled}" @click="toggleLive(source)"><i/></button></td>
                     <td>
                       <div class="row-ops">
                         <button class="op-btn" @click="openEditLive(source)">编辑</button>

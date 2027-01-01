@@ -1035,13 +1035,21 @@ const localConfigUrl = computed(() => {
   return null;
 });
 
+const safeActionDialogImages = computed(() =>
+  (actionDialog.value?.images ?? []).filter(
+    (img) => typeof img?.dataUrl === 'string' && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(img.dataUrl.trim()),
+  ),
+);
+
 async function openConfigWebDialog(url = localConfigUrl.value, title = detail.value?.name || '网页配置中心') {
   if (!url) return;
   try {
     if (window.desktop.app.openConfigWebDialog) {
       await window.desktop.app.openConfigWebDialog(url, title);
+    } else if (/^https?:\/\//i.test(url.trim())) {
+      window.open(url.trim(), '_blank', 'noopener,noreferrer,width=1024,height=740');
     } else {
-      window.open(url, '_blank', 'width=1024,height=740');
+      throw new Error('仅支持打开 http/https 配置中心地址');
     }
     toast.info('已打开配置中心弹窗');
   } catch (err) {
@@ -1070,7 +1078,7 @@ async function copyActionDialogConfigUrl() {
     <header class="vd-head">
       <div>
         <h1>点播</h1>
-        <p>顶部两行精炼筛选，右侧详情按需滑出抽屉，把更大画幅留给高清海报墙。</p>
+        <p>浏览已启用点播片库，支持多维筛选、分类翻页与剧集详情查看。</p>
       </div>
       <div class="vd-head-actions">
         <select v-model="sourceId" class="vd-input vd-source-select" aria-label="选择点播来源" @change="changeSource">
@@ -1292,8 +1300,8 @@ async function copyActionDialogConfigUrl() {
       <aside v-if="detail" class="vd-card vod-detail vd-drawer">
         <div class="vd-drawer-head">
           <div class="vd-drawer-title">
-            <span class="vd-badge accent">影片详情抽屉</span>
-            <small>收起恢复 6 列全宽</small>
+            <span class="vd-badge accent">影片详情</span>
+            <small>按 Esc 可快速收起</small>
           </div>
           <button class="vd-btn vd-btn-icon vd-btn-sm rail-close" aria-label="关闭详情" title="收起抽屉" @click="closeDetailFromUi">
             <AppIcon name="action-close" :size="14" />
@@ -1408,8 +1416,8 @@ async function copyActionDialogConfigUrl() {
 
         <div v-if="actionDialogBusy" class="companion-action-loading">正在与伴侣端同步，请稍候…</div>
 
-        <div v-if="actionDialog.images?.length" class="companion-action-qr">
-          <img v-for="(img, idx) in actionDialog.images" :key="idx" :src="img.dataUrl" alt="登录二维码" class="companion-action-qr-img" />
+        <div v-if="safeActionDialogImages.length" class="companion-action-qr">
+          <img v-for="(img, idx) in safeActionDialogImages" :key="idx" :src="img.dataUrl" alt="登录二维码" class="companion-action-qr-img" />
           <small>使用对应网盘 App 扫码并在手机确认，登录完成后此窗口将自动刷新状态。</small>
         </div>
 

@@ -18,7 +18,11 @@ test('Zod 4 keeps source, live, filter and playback string dictionaries', () => 
 test('Zod 4 preserves IPC unions, bounds, optional fields and playback refinements', () => {
   assert.deepEqual(PlayerCommandSchema.parse({ command: 'seek', value: 12, requestId: 'r', loadId: 'l' }), { command: 'seek', value: 12, requestId: 'r', loadId: 'l' });
   assert.deepEqual(MusicPlayRequestSchema.parse({ trackId: 't' }), { trackId: 't' });
-  assert.equal(PlayerCommandSchema.safeParse({ command: 'volume', value: 101 }).success, false);
+  assert.equal(PlayerCommandSchema.safeParse({ command: 'volume', value: 150 }).success, true);
+  assert.equal(PlayerCommandSchema.safeParse({ command: 'volume', value: 151 }).success, false);
+  assert.equal(PlayerCommandSchema.safeParse({ command: 'aspect-mode', value: 'fill' }).success, true);
+  assert.equal(PlayerCommandSchema.safeParse({ command: 'audio-filter', nightMode: true }).success, true);
+  assert.equal(PlayerCommandSchema.safeParse({ command: 'danmaku-overlay', path: null }).success, true);
   assert.equal(PlayRequestSchema.safeParse({ url: 'x', startSeconds: 20, endSeconds: 10 }).success, false);
   assert.equal(SourceDetailRequestSchema.safeParse({ sourceId: 's', ids: Array(21).fill('id') }).success, false);
 });

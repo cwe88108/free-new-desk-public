@@ -135,7 +135,7 @@ try {
   if (Test-Path -LiteralPath $targetDll) {
     if ((Get-FileHash -LiteralPath $sourceDll -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $targetDll -Algorithm SHA256).Hash) { throw 'Native test DLL differs from the prepared runtime; prepare the runtime before testing.' }
   } else { Copy-Item -LiteralPath $sourceDll -Destination $targetDll }
-  $process = Start-Process -FilePath $Executable -ArgumentList @('--pipe', $pipe, '--test-audio-output', 'null') -PassThru -WindowStyle Hidden
+  $process = Start-Process -FilePath $Executable -ArgumentList @('--pipe', $pipe, '--parent-pid', "$PID", '--test-audio-output', 'null') -PassThru -WindowStyle Hidden
   $ping = Invoke-TestRequest @{ id='hardening-ready'; method='player.ping'; params=@{} }
   if (-not $ping.result.ok) { throw 'Test PlayerHost did not initialize.' }
 
@@ -163,7 +163,7 @@ try {
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardError = $true
-    foreach ($argument in @('--pipe', $pipe, '--test-audio-output', 'null')) { $startInfo.ArgumentList.Add($argument) }
+    foreach ($argument in @('--pipe', $pipe, '--parent-pid', "$PID", '--test-audio-output', 'null')) { $startInfo.ArgumentList.Add($argument) }
     $collisionWatch = [Diagnostics.Stopwatch]::StartNew()
     $collision = [Diagnostics.Process]::Start($startInfo)
     $stderrRead = $collision.StandardError.ReadToEndAsync()

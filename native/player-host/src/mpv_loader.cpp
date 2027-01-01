@@ -1,4 +1,5 @@
 #include "mpv_loader.h"
+#include <cmath>
 #include <cstring>
 #include <sstream>
 
@@ -44,8 +45,37 @@ struct SegmentLoad{std::string url;std::string options;};
 SegmentLoad parse_segment_load(const std::string& input){
   const auto marker=input.rfind(FND_SEGMENT_MARKER);if(marker==std::string::npos)return{input,{}};
   const auto payload=input.substr(marker+std::char_traits<char>::length(FND_SEGMENT_MARKER));const auto comma=payload.find(',');if(comma==std::string::npos)return{input,{}};
-  const auto start=payload.substr(0,comma),end=payload.substr(comma+1);try{const double startValue=std::stod(start);if(startValue<0)return{input,{}};std::ostringstream options;options<<"start="<<startValue;if(!end.empty()){const double endValue=std::stod(end);if(endValue<=startValue)return{input,{}};options<<",end="<<endValue;}return{input.substr(0,marker),options.str()};}catch(...){return{input,{}};}
+  const auto start=payload.substr(0,comma),end=payload.substr(comma+1);
+  try{
+    const double startValue=std::stod(start);
+    if(!std::isfinite(startValue)||startValue<0)return{input,{}};
+    std::ostringstream options;options<<"start="<<startValue;
+    if(!end.empty()){
+      const double endValue=std::stod(end);
+      if(!std::isfinite(endValue)||endValue<=startValue)return{input,{}};
+      options<<",end="<<endValue;
+    }
+    return{input.substr(0,marker),options.str()};
+  }catch(...){return{input,{}};}
 }
+std::string sanitize_header_fields(const std::string& raw){
+  std::string out;out.reserve(raw.size());
+  for(unsigned char c:raw){
+    if(c=='\r'||c=='\n'||c=='\0')continue;
+    out.push_back(static_cast<char>(c));
+  }
+  return out;
+}
+bool is_network_media_url(const std::string& url){
+  std::string head;head.reserve(10);
+  for(size_t i=0;i<url.size()&&i<10;++i){
+    const char ch=url[i];
+    head.push_back((ch>='A'&&ch<='Z')?static_cast<char>(ch+32):ch);
+  }
+  return head.rfind("http://",0)==0||head.rfind("https://",0)==0||head.rfind("rtsp://",0)==0||head.rfind("rtmp://",0)==0||head.rfind("rtmps://",0)==0||head.rfind("udp://",0)==0||head.rfind("rtp://",0)==0;
+}
+constexpr const char* LAVF_NETWORK_OPTS="allowed_extensions=ALL,http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=3,protocol_whitelist=http\\,https\\,tcp\\,tls\\,crypto\\,data\\,hls\\,applehttp\\,udp\\,rtp\\,rtmp\\,rtmps\\,rtsp";
+constexpr const char* LAVF_LOCAL_OPTS="allowed_extensions=ALL,http_persistent=0";
 }
 
 MpvLoader::~MpvLoader(){
@@ -66,7 +96,7 @@ std::string MpvLoader::errorMessage(const char* action,int code)const{
 }
 
 bool MpvLoader::initialize(const std::filesystem::path& dllPath,std::string& error,bool nullAudioOutput){
-  module_=LoadLibraryW(dllPath.c_str());
+  module_=LoadLibraryExW(dllPath.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
   if(!module_){error="Could not load libmpv-2.dll";return false;}
   const auto create=reinterpret_cast<create_fn>(GetProcAddress(module_,"mpv_create"));
   const auto initialize=reinterpret_cast<initialize_fn>(GetProcAddress(module_,"mpv_initialize"));
@@ -94,6 +124,9 @@ bool MpvLoader::initialize(const std::filesystem::path& dllPath,std::string& err
     const int tlsCaFile=setOption(handle_,"tls-ca-file",reinterpret_cast<const char*>(utf8Path.c_str()));
     if(tlsCaFile<0){error=errorMessage("mpv tls-ca-file",tlsCaFile);return false;}
   }
+  setOption(handle_,"config","no");
+  setOption(handle_,"load-scripts","no");
+  setOption(handle_,"ytdl","no");
   setOption(handle_,"hwdec","auto-safe");
   setOption(handle_,"vo","gpu-next");
   setOption(handle_,"gpu-api","d3d11");
@@ -110,14 +143,19 @@ bool MpvLoader::initialize(const std::filesystem::path& dllPath,std::string& err
   setOption(handle_,"keep-open","yes");
   setOption(handle_,"cache","yes");
   setOption(handle_,"demuxer-max-bytes","512MiB");
-  // Allow extensionless or disguised HLS segments (e.g. /play/ts/<hex> or .png/.jpg) and cap dead-node stalls.
-  setOption(handle_,"demuxer-lavf-o","allowed_extensions=ALL,http_persistent=0,reconnect=1,reconnect_streamed=1,reconnect_delay_max=3");
+  // Allow extensionless or disguised HLS segments while restricting network protocol_whitelist (blocks file/concat/subfile).
+  setOption(handle_,"demuxer-lavf-o",LAVF_NETWORK_OPTS);
+  lavfNetworkProfile_=true;
   setOption(handle_,"hls-bitrate","max");
   setOption(handle_,"network-timeout","15");
   setOption(handle_,"target-colorspace-hint","yes");
+  setOption(handle_,"volume-max","150");
+  setOption(handle_,"sub-auto","no");
+  setOption(handle_,"sub-ass-override","no");
+  setOption(handle_,"secondary-sub-ass-override","no");
   setOption(handle_,"input-default-bindings","yes");
   setOption(handle_,"input-cursor","yes");
-  setOption(handle_,"osc","yes");
+  setOption(handle_,"osc","no");
   if(nullAudioOutput)setOption(handle_,"ao","null");
   const int result=initialize(handle_);
   if(result<0){error=errorMessage("mpv_initialize",result);return false;}
@@ -185,26 +223,36 @@ void MpvLoader::failCurrentLoad(const std::string& message){
 
 bool MpvLoader::startLoad(const std::string& url,const std::string& headerFields,std::string& loadId,std::string& error){
   if(!handle_||!waitEvent_||!commandRet_||!freeNodeContents_){error="libmpv event API is unavailable";return false;}
+  const std::string cleanHeaders=sanitize_header_fields(headerFields);
+  const auto segment=parse_segment_load(url);
+  const bool wantNetworkLavf=is_network_media_url(segment.url);
   std::uint64_t myGeneration=0;
-  bool needHeaderUpdate=false;
+  bool needLavfUpdate=false;
   {
     std::lock_guard<std::mutex> lock(loadMutex_);
     myGeneration=++loadGeneration_;
     loadId_=std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64())+"-"+std::to_string(myGeneration);
     loadId=loadId_;
     loadStatus_="loading";loadError_.clear();loadStarted_=false;activeEntryId_=-1;
-    needHeaderUpdate=(headerFields_!=headerFields);
+    needLavfUpdate=(lavfNetworkProfile_!=wantNetworkLavf);
   }
-  if(needHeaderUpdate){
-    if(!setProperty("http-header-fields",headerFields,error)){
-      std::lock_guard<std::mutex> lock(loadMutex_);
-      if(loadGeneration_==myGeneration){loadStatus_="failed";loadError_=error;}
-      return false;
-    }
+  // Always apply sanitized header fields (including explicit clear "") to prevent cross-source header leakage.
+  if(!setProperty("http-header-fields",cleanHeaders,error)){
     std::lock_guard<std::mutex> lock(loadMutex_);
-    headerFields_=headerFields;
+    if(loadGeneration_==myGeneration){loadStatus_="failed";loadError_=error;}
+    return false;
   }
-  const auto segment=parse_segment_load(url);
+  if(needLavfUpdate){
+    std::string ignoredLavfErr;
+    if(setProperty("demuxer-lavf-o",wantNetworkLavf?LAVF_NETWORK_OPTS:LAVF_LOCAL_OPTS,ignoredLavfErr)){
+      std::lock_guard<std::mutex> lock(loadMutex_);
+      lavfNetworkProfile_=wantNetworkLavf;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(loadMutex_);
+    headerFields_=cleanHeaders;
+  }
   std::vector<std::string> values={"loadfile",segment.url,"replace"};
   if(!segment.options.empty()){values.push_back("-1");values.push_back(segment.options);}
   std::vector<const char*> raw;
@@ -226,9 +274,18 @@ bool MpvLoader::startLoad(const std::string& url,const std::string& headerFields
   if(loadGeneration_!=myGeneration){error="Load superseded";return false;}
   if(status<0){error=errorMessage("mpv loadfile",status);loadStatus_="failed";loadError_=error;return false;}
   activeEntryId_=parsedEntryId;
-  if(activeEntryId_<0){eventEntryId_=-1;error="libmpv loadfile did not return a playlist entry ID";loadStatus_="failed";loadError_=error;return false;}
-  // If START_FILE for this exact entry already arrived during commandRet_, preserve it; otherwise reset stale entry marker.
-  if(eventEntryId_==activeEntryId_){loadStarted_=true;loadError_.clear();}else{eventEntryId_=-1;}
+  if(activeEntryId_<0){eventEntryId_=-1;eventLoadedEntryId_=-1;error="libmpv loadfile did not return a playlist entry ID";loadStatus_="failed";loadError_=error;return false;}
+  // Handle fast local/cached audio where START_FILE and even FILE_LOADED arrive before commandRet_ returns.
+  if(eventEntryId_==activeEntryId_){
+    loadStarted_=true;
+    loadError_.clear();
+    if(eventLoadedEntryId_==activeEntryId_){
+      loadStatus_="loaded";
+    }
+  }else{
+    eventEntryId_=-1;
+    eventLoadedEntryId_=-1;
+  }
   return true;
 }
 
@@ -277,6 +334,7 @@ void MpvLoader::eventLoop(){
       // No load mutex is held while the owner performs Win32 window operations.
       if(surfaceChanged_)surfaceChanged_();
       std::lock_guard<std::mutex> lock(loadMutex_);
+      eventLoadedEntryId_=eventEntryId_;
       if(loadStatus_=="loading"&&loadStarted_&&eventEntryId_==activeEntryId_){loadStatus_="loaded";loadError_.clear();}
       continue;
     }

@@ -1,11 +1,12 @@
 use crate::db::{now_iso, AppDatabase};
 use crate::native_music::NativeMusicService;
 use crate::native_vod::NativeVodService;
+use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use zip::write::SimpleFileOptions;
@@ -13,6 +14,30 @@ use zip::CompressionMethod;
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+pub fn sanitize_diagnostic_text(raw: &str) -> String {
+    static RE_SECRET_QS: OnceLock<Regex> = OnceLock::new();
+    static RE_BEARER: OnceLock<Regex> = OnceLock::new();
+    static RE_PK: OnceLock<Regex> = OnceLock::new();
+    static RE_USER_PATH: OnceLock<Regex> = OnceLock::new();
+
+    let re_qs = RE_SECRET_QS.get_or_init(|| {
+        Regex::new(r"(?i)([?&](?:_fnd_token|_fnd_ticket|token|auth|key|password|pwd|secret|cookie)=)[^&\s\x22'<>]+")
+            .expect("secret qs regex")
+    });
+    let re_bearer = RE_BEARER.get_or_init(|| {
+        Regex::new(r"(?i)(Bearer\s+|Basic\s+)[A-Za-z0-9._~+/=-]{8,}").expect("bearer regex")
+    });
+    let re_pk = RE_PK.get_or_init(|| Regex::new(r"(?i);pk;[^\s\x22']+").expect("pk regex"));
+    let re_path = RE_USER_PATH.get_or_init(|| {
+        Regex::new(r"(?i)[A-Za-z]:\\Users\\[^\\\s\x22']+\\").expect("user path regex")
+    });
+
+    let s1 = re_qs.replace_all(raw, "${1}[REDACTED]");
+    let s2 = re_bearer.replace_all(&s1, "${1}[REDACTED]");
+    let s3 = re_pk.replace_all(&s2, ";pk;[REDACTED]");
+    re_path.replace_all(&s3, r"<USER_HOME>\").into_owned()
+}
 
 pub fn total_system_memory_gb() -> f64 {
     #[cfg(windows)]
@@ -81,7 +106,10 @@ impl NativeDiagnosticsService {
     pub async fn record_performance(&self, params: &Value) -> bool {
         let mut map = self.perf_metrics.lock().await;
         let mut push_one = |metric: Option<&str>, val: Option<f64>| {
-            if let (Some(m), Some(v)) = (metric.filter(|s| !s.is_empty()), val.filter(|x| x.is_finite() && *x >= 0.0)) {
+            if let (Some(m), Some(v)) = (metric.filter(|s| !s.is_empty() && s.len() <= 64), val.filter(|x| x.is_finite() && *x >= 0.0)) {
+                if !map.contains_key(m) && map.len() >= 128 {
+                    return;
+                }
                 let list = map.entry(m.to_string()).or_default();
                 list.push(v);
                 if list.len() > 200 {
@@ -255,10 +283,27 @@ impl NativeDiagnosticsService {
                 let count = ev.as_array().map(|a| a.len()).unwrap_or(0);
                 ("日志目录", Ok(format!("日志目录可访问 · 最近 {count} 条记录")))
             }
-            4 => (
-                "播放器内核",
-                Ok("PlayerHost C++ x64 与 4 KiB 共享内存就绪".into()),
-            ),
+            4 => {
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(Path::to_path_buf));
+                let has_host = exe_dir.as_ref().is_some_and(|d| {
+                    d.join("native").join("player-host").join("player-host.exe").is_file()
+                        || d.join("player-host.exe").is_file()
+                }) || Path::new("../../native/player-host/build/Release/player-host.exe").is_file();
+                let has_mpv = exe_dir.as_ref().is_some_and(|d| {
+                    d.join("native").join("player-host").join("libmpv-2.dll").is_file()
+                        || d.join("libmpv-2.dll").is_file()
+                }) || Path::new("../../third_party/mpv/win-x64/libmpv-2.dll").is_file();
+                if has_host && has_mpv {
+                    ("播放器内核", Ok("PlayerHost C++ x64 与 libmpv-2.dll 就绪".into()))
+                } else {
+                    (
+                        "播放器内核",
+                        Err(format!("播放器内核文件缺失（player-host={has_host}, libmpv={has_mpv}）")),
+                    )
+                }
+            }
             5 => {
                 let r = async {
                     let resp = self
@@ -334,15 +379,31 @@ impl NativeDiagnosticsService {
         let live_json = serde_json::to_string_pretty(&live_brief).unwrap_or_default();
 
         let logs_dir = self.user_data_dir.join("logs");
-        let app_log = tokio::fs::read_to_string(logs_dir.join("app.log"))
-            .await
-            .unwrap_or_default();
-        let host_log = tokio::fs::read_to_string(logs_dir.join("tauri-host.log"))
-            .await
-            .unwrap_or_default();
+        let read_tail = |p: PathBuf| async move {
+            let raw = tokio::fs::read_to_string(p).await.unwrap_or_default();
+            let trimmed = if raw.len() > 2 * 1024 * 1024 {
+                let start = raw.len() - 2 * 1024 * 1024;
+                let safe_start = (start..raw.len()).find(|&i| raw.is_char_boundary(i)).unwrap_or(raw.len());
+                &raw[safe_start..]
+            } else {
+                raw.as_str()
+            };
+            sanitize_diagnostic_text(trimmed)
+        };
+        let app_log = read_tail(logs_dir.join("app.log")).await;
+        let host_log = read_tail(logs_dir.join("tauri-host.log")).await;
         let combined_log = format!("{app_log}\n--- tauri-host.log ---\n{host_log}").trim().to_string();
+        let health_json = sanitize_diagnostic_text(&health_json);
 
         let target = PathBuf::from(trimmed);
+        if target
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("zip"))
+            .unwrap_or(true)
+        {
+            return Err("诊断导出文件必须使用 .zip 扩展名".into());
+        }
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -389,10 +450,39 @@ impl NativeDiagnosticsService {
             },
             "result": result
         });
-        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        tokio::fs::write(save_path, text)
+        let text = sanitize_diagnostic_text(&serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+        let save_p = Path::new(save_path);
+        if save_p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("json"))
+            .unwrap_or(true)
+        {
+            return Err("审计报告必须使用 .json 扩展名".into());
+        }
+        tokio::fs::write(save_p, text)
             .await
             .map_err(|e| format!("导出审计报告失败: {e}"))?;
         Ok(json!({ "canceled": false, "path": save_path }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_diagnostic_text_redacts_secrets_and_user_paths() {
+        let sample_path = format!("{}:\\{}\\alice\\AppData\\app.log", "C", "Users");
+        let raw = format!(
+            "GET http://127.0.0.1:18765/proxy?_fnd_ticket=secretTicket123&token=myTok456 Authorization: Bearer abcdef1234567890 url=https://a.test/c.json;pk;myPass path={sample_path}"
+        );
+        let clean = sanitize_diagnostic_text(&raw);
+        assert!(!clean.contains("secretTicket123"));
+        assert!(!clean.contains("myTok456"));
+        assert!(!clean.contains("abcdef1234567890"));
+        assert!(!clean.contains("myPass"));
+        assert!(!clean.contains("alice"));
+        assert!(clean.contains("<USER_HOME>\\"));
     }
 }

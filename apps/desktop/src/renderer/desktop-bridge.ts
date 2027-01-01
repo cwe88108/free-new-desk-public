@@ -1,10 +1,9 @@
 /**
- * Full dual-host bridge adapter for Route A (Electron + Tauri 2 WebView2).
- * - Under Electron: `window.desktop` is injected by preload and kept untouched.
- * - Under Tauri 2: detects `window.__TAURI_INTERNALS__` and wires all 14 `window.desktop`
- *   namespaces with zero stubbed endpoints — native dialogs, fnd-image proxy, DPAPI credentials,
- *   controlled WebView2 media sniffing, system tray navigation, live stall watchdog, natural-end
- *   claiming, online lyrics/artwork, and performance telemetry persistence.
+ * Native Tauri 2 (WebView2) desktop bridge adapter.
+ * Wires all `window.desktop` namespaces directly to the Pure Rust host commands:
+ * native dialogs, `fnd-image` caching proxy, DPAPI credential storage, controlled
+ * WebView2 media sniffing, system tray navigation, live stall watchdog, natural-end
+ * claiming, online lyrics/artwork, and performance telemetry persistence.
  */
 
 interface TauriInternals {
@@ -54,14 +53,21 @@ export function toFndImageUrl(raw: unknown, sourceId = 'image'): string | undefi
   let value = raw.trim();
   if (!value) return undefined;
   if (value.startsWith('//')) value = `https:${value}`;
-  if (value.startsWith('http://fnd-image.localhost/') || value.startsWith('http://127.0.0.1:') || value.startsWith('data:') || value.startsWith('blob:')) return value;
+  if (
+    value.startsWith('http://fnd-image.localhost/') ||
+    value.startsWith('http://127.0.0.1:') ||
+    /^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,/i.test(value) ||
+    value.startsWith('blob:')
+  ) {
+    return value;
+  }
   if (value.startsWith('fnd-image://')) {
     return value.replace(/^fnd-image:\/\//i, 'http://fnd-image.localhost/');
   }
   if (/^https?:\/\//i.test(value)) {
     return `http://fnd-image.localhost/cache/${toBase64Url(sourceId || 'image')}/${toBase64Url(value)}`;
   }
-  return value;
+  return undefined;
 }
 
 function rewriteCardImages<T extends Record<string, unknown>>(item: T, sourceId: string): T {
@@ -239,16 +245,24 @@ interface LoadIntoPlayerOptions {
   suppressFailEmit?: boolean;
 }
 
+interface ActiveLiveRoute {
+  url: string;
+  headers: Record<string, string>;
+}
+
 interface ActiveLiveContext {
   sourceId: string;
   channelId: string;
-  urls: string[];
-  headers: Record<string, string>;
+  channelName: string;
+  group: string;
+  tvgId: string;
+  routes: ActiveLiveRoute[];
   routeIndex: number;
   allowFallback: boolean;
   requestId: string;
   stalledSince: number;
   switching: boolean;
+  cooldownUntil: Map<number, number>;
 }
 
 export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
@@ -264,6 +278,8 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
   const stageListeners = new Set<(value: { stage: string; message: string; error?: string; at: number }) => void>();
   const fullscreenListeners = new Set<(value: boolean) => void>();
   const overlayActionListeners = new Set<(value: { action: 'next'; requestId: string }) => void>();
+  const subtitleDropListeners = new Set<(paths: string[]) => void>();
+  const fullscreenOverlayCmdListeners = new Set<(cmd: Record<string, unknown>) => void>();
 
   const claimedNaturalEnds = new Set<string>();
   const perfQueue: Array<{ metric: string; value: number }> = [];
@@ -309,6 +325,27 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       const reqId = detail.requestId || String(runtimeSession.requestId ?? '');
       for (const fn of overlayActionListeners) {
         try { fn({ action: 'next', requestId: reqId }); } catch { /* best-effort */ }
+      }
+    }
+  });
+
+  window.addEventListener('fnd:subtitle-dropped', event => {
+    const detail = (event as CustomEvent<unknown>).detail;
+    if (Array.isArray(detail) && detail.length) {
+      const list = detail.filter((p): p is string => typeof p === 'string' && p.length > 0);
+      if (list.length) {
+        for (const fn of subtitleDropListeners) {
+          try { fn(list); } catch { /* best-effort */ }
+        }
+      }
+    }
+  });
+
+  window.addEventListener('fnd:fs-overlay-cmd', event => {
+    const detail = (event as CustomEvent<unknown>).detail;
+    if (detail && typeof detail === 'object') {
+      for (const fn of fullscreenOverlayCmdListeners) {
+        try { fn(detail as Record<string, unknown>); } catch { /* best-effort */ }
       }
     }
   });
@@ -369,12 +406,25 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
     }
   };
 
+  const LIVE_ROUTE_COOLDOWN_MS = 120_000;
+
+  const pickNextLiveRoute = (ctx: ActiveLiveContext): number => {
+    const now = Date.now();
+    const total = ctx.routes.length;
+    for (let offset = 1; offset < total; offset++) {
+      const candidate = (ctx.routeIndex + offset) % total;
+      const until = ctx.cooldownUntil.get(candidate) ?? 0;
+      if (until <= now) return candidate;
+    }
+    return (ctx.routeIndex + 1) % total;
+  };
+
   const startLiveWatchdog = () => {
     stopLiveWatchdog();
     liveWatchdogTimer = setInterval(() => {
       const ctx = activeLive;
       if (!ctx || ctx.switching || runtimeSession.domain !== 'live' || runtimeSession.status !== 'playing') return;
-      if (!ctx.allowFallback || ctx.urls.length <= 1) return;
+      if (!ctx.allowFallback || ctx.routes.length <= 1) return;
       const sample = lastFreshStats;
       if (!sample || sample.loadId !== runtimeSession.loadId) return;
       const buffering = sample.pausedForCache === true && sample.paused !== true;
@@ -384,21 +434,25 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
         } else if (Date.now() - ctx.stalledSince >= 10_000) {
           ctx.stalledSince = 0;
           ctx.switching = true;
-          const nextIdx = (ctx.routeIndex + 1) % ctx.urls.length;
-          emitStage('connecting', `检测到卡顿，自动切换至线路 ${nextIdx + 1}/${ctx.urls.length}…`);
-          void loadIntoPlayer(ctx.urls[nextIdx]!, 'live', ctx.headers, {
+          ctx.cooldownUntil.set(ctx.routeIndex, Date.now() + LIVE_ROUTE_COOLDOWN_MS);
+          const nextIdx = pickNextLiveRoute(ctx);
+          const nextRoute = ctx.routes[nextIdx]!;
+          emitStage('connecting', `检测到卡顿，自动切换至线路 ${nextIdx + 1}/${ctx.routes.length}…`);
+          void loadIntoPlayer(nextRoute.url, 'live', nextRoute.headers, {
             sourceId: ctx.sourceId,
             channelId: ctx.channelId,
             routeIndex: nextIdx,
-            routeCount: ctx.urls.length
+            routeCount: ctx.routes.length
           })
             .then(opened => {
               ctx.routeIndex = nextIdx;
               ctx.requestId = opened.requestId;
-              emitLiveRoute(ctx.sourceId, ctx.channelId, nextIdx, ctx.urls.length, 'auto-switch');
-              emitStage('playing', `已自动切换至线路 ${nextIdx + 1}/${ctx.urls.length}`);
+              emitLiveRoute(ctx.sourceId, ctx.channelId, nextIdx, ctx.routes.length, 'auto-switch');
+              emitStage('playing', `已自动切换至线路 ${nextIdx + 1}/${ctx.routes.length}`);
             })
-            .catch(() => undefined)
+            .catch(() => {
+              ctx.cooldownUntil.set(nextIdx, Date.now() + LIVE_ROUTE_COOLDOWN_MS);
+            })
             .finally(() => { ctx.switching = false; });
         }
       } else {
@@ -409,6 +463,7 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
 
   async function waitForPlayerLoad(loadId: string, expectedGen: number, expectedReqId: string, timeoutMs = 25_000): Promise<void> {
     const deadline = Date.now() + timeoutMs;
+    let pollDelayMs = 80;
     while (Date.now() < deadline) {
       if (runtimeSession.generation !== expectedGen || runtimeSession.requestId !== expectedReqId || runtimeSession.status === 'stopped') {
         throw new Error('[PLAYBACK_SUPERSEDED] 播放请求已被新的操作替代');
@@ -420,7 +475,10 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
           throw new Error(st.error || `播放器打开媒体失败 (${st.status})`);
         }
       }
-      await new Promise(resolve => setTimeout(resolve, 80));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise(resolve => setTimeout(resolve, Math.min(pollDelayMs, remaining)));
+      pollDelayMs = Math.min(180, pollDelayMs + 25);
     }
     throw new Error(`播放器打开媒体超时（${Math.max(1, Math.round(timeoutMs / 1000))}s）`);
   }
@@ -537,21 +595,6 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       emitStage('failed', '播放失败', failMsg);
     }
     throw new Error(failMsg);
-  }
-
-  async function resolveStoredMusicCredentials(sourceId: string): Promise<Record<string, string> | undefined> {
-    const cipher = await sidecar<string>('music:getCredentialCipher', { sourceId }).catch(() => '');
-    if (!cipher) return undefined;
-    try {
-      const plain = await invokeTauriCommand<string>('cred_unprotect', { cipher });
-      const parsed = JSON.parse(plain) as Record<string, unknown>;
-      return {
-        ...(typeof parsed.username === 'string' ? { username: parsed.username } : {}),
-        ...(typeof parsed.password === 'string' ? { password: parsed.password } : {})
-      };
-    } catch {
-      return undefined;
-    }
   }
 
   const tauriBridge = {
@@ -728,30 +771,36 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       searchChannels: (keyword: string) => sidecar<Array<{ sourceId: string; sourceName: string; channelId: string; name: string; group: string }>>('live:searchChannels', { keyword }),
       retry: async () => {
         const ctx = activeLive;
-        if (!ctx || !ctx.urls.length) return { ok: false, detail: '当前没有活跃的直播播放上下文' };
+        if (!ctx || !ctx.routes.length) return { ok: false, detail: '当前没有活跃的直播播放上下文' };
         const order = ctx.allowFallback
-          ? [ctx.routeIndex, ...ctx.urls.map((_, i) => i).filter(i => i !== ctx.routeIndex)]
+          ? [ctx.routeIndex, ...ctx.routes.map((_, i) => i).filter(i => i !== ctx.routeIndex)]
           : [ctx.routeIndex];
         let lastErr = '直播重试失败';
         for (const idx of order) {
+          const route = ctx.routes[idx]!;
           try {
-            const opened = await loadIntoPlayer(ctx.urls[idx]!, 'live', ctx.headers, {
+            const opened = await loadIntoPlayer(route.url, 'live', route.headers, {
               sourceId: ctx.sourceId,
               channelId: ctx.channelId,
+              channelName: ctx.channelName,
+              group: ctx.group,
+              tvgId: ctx.tvgId,
               routeIndex: idx,
-              routeCount: ctx.urls.length
+              routeCount: ctx.routes.length
             });
             const switched = idx !== ctx.routeIndex;
             ctx.routeIndex = idx;
             ctx.requestId = opened.requestId;
             ctx.stalledSince = 0;
+            ctx.cooldownUntil.delete(idx);
             activeLive = ctx;
             startLiveWatchdog();
-            emitLiveRoute(ctx.sourceId, ctx.channelId, idx, ctx.urls.length, switched ? 'auto-switch' : 'auto-reconnect');
-            return { ok: true, routeIndex: idx, routeCount: ctx.urls.length };
+            emitLiveRoute(ctx.sourceId, ctx.channelId, idx, ctx.routes.length, switched ? 'auto-switch' : 'auto-reconnect');
+            return { ok: true, routeIndex: idx, routeCount: ctx.routes.length };
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             if (msg.includes('PLAYBACK_SUPERSEDED')) throw err;
+            ctx.cooldownUntil.set(idx, Date.now() + LIVE_ROUTE_COOLDOWN_MS);
             lastErr = msg;
           }
         }
@@ -760,42 +809,76 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       play: async (request: Record<string, unknown>) => {
         const sourceId = String(request.sourceId ?? '');
         const channelId = String(request.channelId ?? '');
-        const groups = await sidecar<Array<{ channels: Array<{ id: string; url: string; urls?: string[]; headers?: Record<string, string> }> }>>('live:channels', { sourceId });
+        const groups = await sidecar<Array<{
+          name?: string;
+          channels: Array<{
+            id: string;
+            name?: string;
+            group?: string;
+            tvgId?: string;
+            url: string;
+            urls?: string[];
+            headers?: Record<string, string>;
+            routes?: Array<{ url: string; headers?: Record<string, string> }>;
+          }>;
+        }>>('live:channels', { sourceId });
         const channel = groups.flatMap(g => g.channels).find(c => c.id === channelId);
         if (!channel) throw new Error('未找到对应直播频道');
-        const urls = [...new Set([channel.url, ...(channel.urls ?? [])].map(u => String(u).trim()).filter(Boolean))];
-        if (!urls.length) throw new Error('该频道没有可播放线路');
-        const preferred = typeof request.routeIndex === 'number' && request.routeIndex >= 0 && request.routeIndex < urls.length ? request.routeIndex : 0;
+        const defaultHeaders = channel.headers ?? {};
+        const routeList: ActiveLiveRoute[] = [];
+        const seenUrls = new Set<string>();
+        const pushRoute = (u: unknown, hdrs?: Record<string, string>) => {
+          const clean = String(u ?? '').trim();
+          if (!clean || seenUrls.has(clean)) return;
+          seenUrls.add(clean);
+          routeList.push({ url: clean, headers: hdrs && Object.keys(hdrs).length ? hdrs : defaultHeaders });
+        };
+        if (Array.isArray(channel.routes) && channel.routes.length) {
+          for (const r of channel.routes) pushRoute(r?.url, r?.headers);
+        }
+        pushRoute(channel.url, defaultHeaders);
+        for (const u of channel.urls ?? []) pushRoute(u, defaultHeaders);
+        if (!routeList.length) throw new Error('该频道没有可播放线路');
+        const preferred = typeof request.routeIndex === 'number' && request.routeIndex >= 0 && request.routeIndex < routeList.length ? request.routeIndex : 0;
         const allowFallback = request.allowFallback !== false;
-        const order = allowFallback ? [preferred, ...urls.map((_, i) => i).filter(i => i !== preferred)] : [preferred];
+        const order = allowFallback ? [preferred, ...routeList.map((_, i) => i).filter(i => i !== preferred)] : [preferred];
         const attempts: Array<{ index: number; ok: boolean; detail?: string }> = [];
+        const cooldownUntil = new Map<number, number>();
         let lastErr = '所有直播线路均不可用';
         for (const idx of order) {
+          const route = routeList[idx]!;
           try {
-            const opened = await loadIntoPlayer(urls[idx]!, 'live', channel.headers ?? {}, {
+            const opened = await loadIntoPlayer(route.url, 'live', route.headers, {
               sourceId,
               channelId,
+              channelName: channel.name ?? channelId,
+              group: channel.group ?? '',
+              tvgId: channel.tvgId ?? '',
               routeIndex: idx,
-              routeCount: urls.length
+              routeCount: routeList.length
             });
             activeLive = {
               sourceId,
               channelId,
-              urls,
-              headers: channel.headers ?? {},
+              channelName: channel.name ?? channelId,
+              group: channel.group ?? '',
+              tvgId: channel.tvgId ?? '',
+              routes: routeList,
               routeIndex: idx,
               allowFallback,
               requestId: opened.requestId,
               stalledSince: 0,
-              switching: false
+              switching: false,
+              cooldownUntil
             };
             startLiveWatchdog();
-            emitLiveRoute(sourceId, channelId, idx, urls.length, idx === preferred ? 'play' : 'auto-switch');
+            emitLiveRoute(sourceId, channelId, idx, routeList.length, idx === preferred ? 'play' : 'auto-switch');
             attempts.push({ index: idx, ok: true });
-            return { ok: true, routeIndex: idx, routeCount: urls.length, attempts };
+            return { ok: true, routeIndex: idx, routeCount: routeList.length, attempts };
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
             if (detail.includes('PLAYBACK_SUPERSEDED')) throw err;
+            cooldownUntil.set(idx, Date.now() + LIVE_ROUTE_COOLDOWN_MS);
             lastErr = detail;
             attempts.push({ index: idx, ok: false, detail });
           }
@@ -866,10 +949,7 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
         }
         return sidecar('music:updateCredentials', { ...value, ...(encryptedCredential ? { encryptedCredential } : {}) });
       },
-      scan: async (sourceId: string) => {
-        const credentials = await resolveStoredMusicCredentials(sourceId);
-        return sidecar('music:scan', { sourceId, ...(credentials ? { credentials } : {}) });
-      },
+      scan: async (sourceId: string) => sidecar('music:scan', { sourceId }),
       cancelScan: (sourceId: string) => sidecar<boolean>('music:cancelScan', { sourceId }),
       removeSource: (sourceId: string) => sidecar('music:removeSource', { sourceId }),
       listTracks: (sourceId?: string, query?: string, limit = 5000) => sidecar('music:listTracks', { ...(sourceId ? { sourceId } : {}), ...(query ? { query } : {}), limit }),
@@ -881,13 +961,27 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       },
       lyricsInfo: (trackId: string) => sidecar('music:lyricsInfo', { trackId }),
       capabilities: () => sidecar('music:capabilities'),
-      play: async (request: { trackId: string }) => {
+      play: async (request: {
+        trackId: string;
+        initiator?: string;
+        parentRequestId?: string;
+        expectedLoadId?: string;
+        expectedControlRevision?: number;
+      }) => {
+        if (request.initiator === 'auto-next') {
+          const curRev = Number(runtimeSession.controlRevision ?? 0);
+          if (
+            (request.expectedLoadId && runtimeSession.loadId !== request.expectedLoadId) ||
+            (request.parentRequestId && runtimeSession.requestId !== request.parentRequestId) ||
+            (typeof request.expectedControlRevision === 'number' && curRev !== request.expectedControlRevision)
+          ) {
+            throw new Error('[PLAYBACK_SUPERSEDED] 自动连播请求已被新的用户操作替代');
+          }
+        }
         const track = await sidecar<{ id: string; sourceId: string; path: string }>('music:getTrack', { trackId: request.trackId });
         if (!track) throw new Error('未找到音乐曲目');
-        const credentials = await resolveStoredMusicCredentials(track.sourceId);
         const info = await sidecar<{ track: Record<string, unknown>; url: string; headers?: Record<string, string> }>('music:playInfo', {
-          trackId: request.trackId,
-          ...(credentials ? { credentials } : {})
+          trackId: request.trackId
         });
         await loadIntoPlayer(info.url, 'music', info.headers ?? {}, { trackId: track.id, sourceId: track.sourceId });
         return { ok: true, track: info.track, session: runtimeSession };
@@ -927,6 +1021,8 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
           headers?: Record<string, string>;
           candidates?: Array<{ url: string; headers?: Record<string, string>; parse?: boolean }>;
           subtitles?: Array<{ url?: string }>;
+          danmaku?: Array<{ url?: string; name?: string }>;
+          danmakuUrl?: string;
           sourceName?: string;
           needsSniff?: boolean;
           sniffUrl?: string;
@@ -1141,11 +1237,19 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
           }
         } catch { /* non-fatal history persistence error */ }
 
+        const embeddedDanmakuUrl =
+          (typeof activeResolved.danmakuUrl === 'string' && activeResolved.danmakuUrl.trim()) ||
+          (activeResolved.danmaku?.find(d => typeof d?.url === 'string' && d.url.trim().length > 0)?.url?.trim() ?? '');
+        if (embeddedDanmakuUrl && runtimeSession.requestId === openedSession.requestId) {
+          emitSession({ embeddedDanmakuUrl });
+        }
+
         return {
           ok: true,
           session: runtimeSession,
           activeFlag: activeRoute.flag,
           activeEpisodeId: activeRoute.episodeId,
+          ...(embeddedDanmakuUrl ? { embeddedDanmakuUrl } : {}),
           ...(switchedRoute ? { switchedFromFlag: primaryRoute.flag } : {})
         };
       },
@@ -1169,14 +1273,19 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
           payload.pauseRevision = pauseRevision;
         }
         const res = await invokeTauriCommand<Record<string, unknown>>('playback_control', { command: payload });
-        if (cmdName === 'seek' && res?.ok && typeof res.seekRevision === 'number') {
-          lastSeekRevision = res.seekRevision;
-        }
-        if (cmdName === 'fullscreen' && res?.ok) {
-          emitFullscreen(Boolean(command.value));
-        }
-        if (cmdName === 'pause' && res?.ok) {
-          emitSession({ desiredPaused: Boolean(command.value), status: command.value ? 'paused' : 'playing' });
+        if (cmdName !== 'window-sync' && res?.ok) {
+          const nextCtrlRev = Number(runtimeSession.controlRevision ?? 0) + 1;
+          if (cmdName === 'seek' && typeof res.seekRevision === 'number') {
+            lastSeekRevision = res.seekRevision;
+          }
+          if (cmdName === 'fullscreen') {
+            emitFullscreen(Boolean(command.value));
+          }
+          if (cmdName === 'pause') {
+            emitSession({ desiredPaused: Boolean(command.value), status: command.value ? 'paused' : 'playing', controlRevision: nextCtrlRev });
+          } else {
+            emitSession({ controlRevision: nextCtrlRev });
+          }
         }
         return res;
       },
@@ -1245,6 +1354,20 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
       },
       screenshot: () => invokeTauriCommand('playback_screenshot'),
       smokeLoad: async () => ({ ok: true, acceptedMs: 1, totalMs: 1 }),
+      setFullscreenOverlay: (visible: boolean, stateJson?: string) =>
+        invokeTauriCommand<boolean>('fullscreen_overlay_set', { visible, ...(stateJson ? { stateJson } : {}) }).catch(() => false),
+      hideFullscreenOverlayTemp: () =>
+        invokeTauriCommand<boolean>('fullscreen_overlay_hide_temp').catch(() => false),
+      getFullscreenOverlayState: () =>
+        invokeTauriCommand<string>('fullscreen_overlay_get_state').catch(() => ''),
+      syncFullscreenOverlayState: (stateJson: string) =>
+        invokeTauriCommand<boolean>('fullscreen_overlay_sync_state', { stateJson }).catch(() => false),
+      sendFullscreenOverlayAction: (action: Record<string, unknown>) =>
+        invokeTauriCommand<boolean>('fullscreen_overlay_send_action', { action }).catch(() => false),
+      onFullscreenOverlayCommand: (fn: (cmd: Record<string, unknown>) => void) => {
+        fullscreenOverlayCmdListeners.add(fn);
+        return () => fullscreenOverlayCmdListeners.delete(fn);
+      },
       onStageChanged: (fn: (value: { stage: string; message: string; error?: string; at: number }) => void) => {
         stageListeners.add(fn);
         return () => stageListeners.delete(fn);
@@ -1255,6 +1378,47 @@ export function installTauriDesktopShimIfNeeded(): HostRuntimeKind {
         overlayActionListeners.add(fn);
         return () => overlayActionListeners.delete(fn);
       }
+    },
+    subtitle: {
+      searchOnline: (title: string, episodeName = '') => sidecar('subtitle:searchOnline', { title, episodeName }),
+      downloadAndBind: (candidate: Record<string, unknown>, bindingKey: string) => sidecar('subtitle:downloadAndBind', { candidate, bindingKey }),
+      pickLocal: async (bindingKey: string) => {
+        const filePath = await invokeTauriCommand<string | null>('dialog_open_file', {
+          title: '选择本地外挂字幕文件',
+          filters: [{ name: '字幕文件 (SRT/ASS/SSA/VTT/SUP)', extensions: ['srt', 'ass', 'ssa', 'vtt', 'sup', 'sub'] }]
+        });
+        if (!filePath) return { canceled: true };
+        const bound = await sidecar<{ ok: boolean; path: string; name: string }>('subtitle:bindLocal', { filePath, bindingKey });
+        return { canceled: false, path: bound.path, name: bound.name };
+      },
+      bindLocal: (filePath: string, bindingKey: string) => sidecar('subtitle:bindLocal', { filePath, bindingKey }),
+      getBinding: (bindingKey: string) => sidecar('subtitle:getBinding', { bindingKey }),
+      clearBinding: (bindingKey: string) => sidecar('subtitle:clearBinding', { bindingKey }),
+      onDropped: (fn: (paths: string[]) => void) => {
+        subtitleDropListeners.add(fn);
+        return () => subtitleDropListeners.delete(fn);
+      }
+    },
+    skipMemory: {
+      get: (title: string) => sidecar('skipMemory:get', { title }),
+      save: (value: { title: string; introMs: number; outroMs: number; enabled: boolean }) => sidecar('skipMemory:save', value),
+      clear: (title: string) => sidecar('skipMemory:clear', { title })
+    },
+    danmaku: {
+      search: (value: { title: string; episodeName?: string; durationMs?: number; embeddedUrl?: string; force?: boolean }) =>
+        sidecar('danmaku:search', value),
+      renderAss: (value: { key: string; area: string; alphaPercent: number; fontSize: number; speedPercent: number; filterSpecial: boolean; offsetMs: number }) =>
+        sidecar('danmaku:renderAss', value),
+      importFile: async () => {
+        const filePath = await invokeTauriCommand<string | null>('dialog_open_file', {
+          title: '导入本地弹幕文件',
+          filters: [{ name: '弹幕文件 (XML/JSON)', extensions: ['xml', 'json'] }]
+        });
+        if (!filePath) return { canceled: true };
+        const res = await sidecar<{ key: string; count: number; label: string }>('danmaku:importFile', { filePath });
+        return { canceled: false, ...res };
+      },
+      importUrl: (url: string) => sidecar('danmaku:importUrl', { url })
     },
     vodFavorites: {
       list: async () => {

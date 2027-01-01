@@ -16,8 +16,8 @@ const version = pkg.version || '1.8.0';
 function findJavaHome() {
   const candidates = [
     process.env.FREE_NEW_DESK_JAVA_HOME,
-    'C:\\Program Files\\Microsoft\\jdk-17.0.19.10-hotspot',
-    process.env.JAVA_HOME
+    process.env.JAVA_HOME,
+    'C:\\Program Files\\Microsoft\\jdk-17.0.19.10-hotspot'
   ].filter(Boolean);
   return candidates[0];
 }
@@ -135,10 +135,21 @@ try {
   const defaultKeyStore = path.join(project, 'build', 'companion-signing.p12');
   const keyStore = process.env.FND_COMPANION_KEYSTORE || defaultKeyStore;
   const keyAlias = process.env.FND_COMPANION_KEY_ALIAS || 'fnd-companion';
-  const ksPass = process.env.FND_COMPANION_KEYSTORE_PASS || 'fnd-companion-local-signing';
-  env.FND_COMPANION_SIGN_PASS = ksPass;
+  const passFile = `${keyStore}.pass`;
   await mkdir(path.dirname(keyStore), { recursive: true });
   const ksExists = await readFile(keyStore).then(() => true, () => false);
+  let ksPass = process.env.FND_COMPANION_KEYSTORE_PASS || '';
+  if (!ksPass) {
+    ksPass = await readFile(passFile, 'utf8').then(s => s.trim(), () => '');
+  }
+  if (!ksPass && !ksExists) {
+    ksPass = signPassword;
+    await writeFile(passFile, `${ksPass}\n`, { encoding: 'utf8', mode: 0o600 });
+  }
+  if (!ksPass && ksExists) {
+    throw new Error(`Keystore ${keyStore} exists without FND_COMPANION_KEYSTORE_PASS or ${path.basename(passFile)}.`);
+  }
+  env.FND_COMPANION_SIGN_PASS = ksPass;
   if (!ksExists) {
     run(javaTool('keytool'), [
       '-genkeypair', '-keystore', keyStore, '-storetype', 'PKCS12', '-alias', keyAlias,

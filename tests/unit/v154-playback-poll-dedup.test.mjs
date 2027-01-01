@@ -33,15 +33,18 @@ test('PlayerView reuses shared stats and load status while preserving session id
   assert.match(player,/clockLoadStatus/);
   assert.match(player,/clockRuntime/);
   assert.match(player,/refreshPlaybackClock\(\)/);
-  const refreshBody=player.slice(player.indexOf('async function refresh(){'),player.indexOf('async function command('));
-  const commandBody=player.slice(player.indexOf('async function command('),player.indexOf('const removeAfterNavigation'));
+  const refreshStart=player.indexOf('async function refresh()');
+  const commandStart=player.indexOf('async function command(');
+  assert.ok(refreshStart>=0&&commandStart>refreshStart);
+  const refreshBody=player.slice(refreshStart,commandStart);
+  const commandBody=player.slice(commandStart,player.indexOf('const removeAfterNavigation'));
   assert.doesNotMatch(refreshBody,/refreshPlaybackClock/);
   assert.match(commandBody,/refreshPlaybackClock/);
   assert.doesNotMatch(player,/playback\.query\(['"]stats['"]\)/);
   assert.doesNotMatch(player,/playback\.query\(['"]load-status['"]\)/);
-  assert.match(player,/nextStats\.requestId!==runtimeSession\.value\.requestId/);
-  assert.match(player,/nextStats\.loadId!==runtimeSession\.value\.loadId/);
-  assert.match(player,/clockStale\.value\?null:clockStats\.value/);
+  assert.match(player,/nextStats\.requestId\s*!==\s*runtimeSession\.value\.requestId/);
+  assert.match(player,/nextStats\.loadId\s*!==\s*runtimeSession\.value\.loadId/);
+  assert.match(player,/clockStale\.value\s*\?\s*null\s*:\s*clockStats\.value/);
 });
 
 test('one shared playback clock owns the periodic stats/load/runtime polling',()=>{

@@ -28,6 +28,8 @@ const viewMode = ref<'grid' | 'list'>(localStorage.getItem('favorites.viewMode')
 const bulk = ref(false);
 const selected = ref(new Set<string>());
 const menuOpenKey = ref('');
+const renamingKey = ref('');
+const renameDraft = ref('');
 
 const visibleVod = computed(() =>
   items.value
@@ -184,12 +186,24 @@ async function removeSelected() {
     await reload().catch(() => {});
   }
 }
-async function rename(item: VodFavorite) {
+function startRename(item: VodFavorite) {
   menuOpenKey.value = '';
-  const value = window.prompt('输入收藏显示名称', item.label ?? item.name)?.trim();
-  if (!value) return;
+  renamingKey.value = key(item);
+  renameDraft.value = item.label ?? item.name;
+}
+function cancelRename() {
+  renamingKey.value = '';
+  renameDraft.value = '';
+}
+async function confirmRename(item: VodFavorite) {
+  const value = renameDraft.value.trim();
+  if (!value) {
+    cancelRename();
+    return;
+  }
   try {
     await renameVodFavorite(item.sourceId, item.videoId, value);
+    cancelRename();
     await reload();
   } catch (errorValue) {
     error.value = '修改收藏名称失败：' + (errorValue instanceof Error ? errorValue.message : String(errorValue));
@@ -252,7 +266,7 @@ const descriptionText = computed(() => descriptionToText(detail.value?.descripti
     <header class="fv-head">
       <div>
         <h1>收藏</h1>
-        <p>集中管理点播片单、常看直播频道与节目预约；移除空白右侧栏，点击再按需展开详情。</p>
+        <p>集中管理点播片单、常看直播频道与节目预约，点击卡片可快速查看剧集详情。</p>
       </div>
       <div class="fv-head-actions">
         <button class="fv-btn fv-btn-sm" @click="checkSources">检查来源状态</button>
@@ -339,7 +353,19 @@ const descriptionText = computed(() => descriptionToText(detail.value?.descripti
               </button>
               <div class="fv-card-foot">
                 <div class="fv-card-copy">
-                  <strong :title="item.label ?? item.name">{{ item.label ?? item.name }}</strong>
+                  <div v-if="renamingKey === key(item)" class="fv-rename-row" @click.stop>
+                    <input
+                      v-model="renameDraft"
+                      class="fv-rename-input"
+                      maxlength="80"
+                      aria-label="编辑收藏显示名称"
+                      @keyup.enter="confirmRename(item)"
+                      @keyup.escape="cancelRename"
+                    />
+                    <button type="button" class="fv-op-btn active" @click="confirmRename(item)">保存</button>
+                    <button type="button" class="fv-op-btn" @click="cancelRename">取消</button>
+                  </div>
+                  <strong v-else :title="item.label ?? item.name">{{ item.label ?? item.name }}</strong>
                   <small :class="{ bad: !availableSources.has(item.sourceId) }">
                     {{ availableSources.has(item.sourceId) ? item.sourceName : '来源暂不可用 · 收藏已保留' }}
                   </small>
@@ -350,7 +376,7 @@ const descriptionText = computed(() => descriptionToText(detail.value?.descripti
                   </button>
                   <div v-if="menuOpenKey === key(item)" class="fv-pop">
                     <button @click="quickPlay(item)">立即播放</button>
-                    <button @click="rename(item)">重命名</button>
+                    <button @click="startRename(item)">重命名</button>
                     <button class="danger" @click="remove(item)">取消收藏</button>
                   </div>
                 </div>
@@ -382,7 +408,7 @@ const descriptionText = computed(() => descriptionToText(detail.value?.descripti
           <section v-if="visibleReservations.length" class="fv-card fv-section">
             <div class="fv-sec-head">
               <strong>已预约节目 · {{ visibleReservations.length }} 项</strong>
-              <RouterLink class="fv-ghost-btn" to="/settings?section=diagnostics">预约设置 →</RouterLink>
+              <RouterLink class="fv-ghost-btn" to="/settings?section=reservations">预约设置 →</RouterLink>
             </div>
             <div class="fv-res-list">
               <article v-for="item in visibleReservations" :key="item.id" class="fv-mini-row">
@@ -391,7 +417,7 @@ const descriptionText = computed(() => descriptionToText(detail.value?.descripti
                   <strong>{{ item.programTitle }}</strong>
                   <small class="tnum">{{ item.channelName }} · {{ new Date(item.start).toLocaleString() }}</small>
                 </div>
-                <RouterLink class="fv-op-btn" to="/settings?section=diagnostics">管理</RouterLink>
+                <RouterLink class="fv-op-btn" to="/settings?section=reservations">管理</RouterLink>
               </article>
             </div>
           </section>
@@ -491,6 +517,22 @@ const descriptionText = computed(() => descriptionToText(detail.value?.descripti
 }
 .fv-import input {
   display: none;
+}
+.fv-rename-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.fv-rename-input {
+  min-width: 0;
+  flex: 1;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--accent);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
 }
 .fv-card {
   background: var(--surface);

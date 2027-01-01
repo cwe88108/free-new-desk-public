@@ -163,7 +163,12 @@ public final class MainActivity extends Activity {
         footLeft.setTextColor(C_MUTED);
         footLeft.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         TextView footRight = new TextView(this);
-        footRight.setText("Free New Desk Companion V1.8.1");
+        String appVersion = "2.0.0";
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.trim().isEmpty()) appVersion = vn.trim();
+        } catch (Throwable ignored) { }
+        footRight.setText("Free New Desk Companion V" + appVersion);
         footRight.setTextSize(11f);
         footRight.setTextColor(C_MUTED);
         footer.addView(footLeft);
@@ -184,18 +189,24 @@ public final class MainActivity extends Activity {
     }
 
     private void handleLaunchIntent(Intent intent) {
-        // Auto-start & optional zero-touch token pairing when launched via local ADB host
+        // Auto-start & optional zero-touch loopback token pairing when launched via local ADB host.
+        // Security hardening: never allow external Intents to force allow_lan=true or overwrite
+        // the pairing token while LAN mode is active.
         if (intent == null || !intent.getBooleanExtra("auto_start", false)) {
             return;
         }
+        boolean requestedLan = intent.hasExtra(CompanionForegroundService.EXTRA_ALLOW_LAN)
+            && intent.getBooleanExtra(CompanionForegroundService.EXTRA_ALLOW_LAN, false);
+        if (intent.hasExtra(CompanionForegroundService.EXTRA_ALLOW_LAN) && !requestedLan && lanSwitch != null) {
+            lanSwitch.setChecked(false);
+        }
         String presetToken = intent.getStringExtra(CompanionForegroundService.EXTRA_TOKEN);
         boolean tokenUpdated = false;
-        if (presetToken != null && presetToken.trim().length() >= 16) {
+        boolean loopbackOnlyIntent = intent.hasExtra(CompanionForegroundService.EXTRA_ALLOW_LAN) && !requestedLan;
+        boolean currentlyExposingLan = CompanionForegroundService.isRunning() && CompanionForegroundService.isAllowLan();
+        if (loopbackOnlyIntent && !currentlyExposingLan && presetToken != null && presetToken.trim().length() >= 16) {
             CompanionForegroundService.setToken(this, presetToken.trim());
             tokenUpdated = true;
-        }
-        if (intent.hasExtra(CompanionForegroundService.EXTRA_ALLOW_LAN) && lanSwitch != null) {
-            lanSwitch.setChecked(intent.getBooleanExtra(CompanionForegroundService.EXTRA_ALLOW_LAN, false));
         }
         if (!CompanionForegroundService.isRunning() || tokenUpdated) {
             startCompanion();

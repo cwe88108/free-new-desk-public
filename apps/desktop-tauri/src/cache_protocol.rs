@@ -55,7 +55,14 @@ impl ImageCacheProtocol {
         hex
     }
 
+    pub fn is_valid_cache_key(key: &str) -> bool {
+        key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
     pub fn get(&self, key: &str) -> Option<CachedImage> {
+        if !Self::is_valid_cache_key(key) {
+            return None;
+        }
         if let Ok(mut guard) = self.l1.lock() {
             if let Some(hit) = guard.entries.get(key) {
                 return Some(hit.clone());
@@ -81,6 +88,9 @@ impl ImageCacheProtocol {
 
     #[allow(dead_code)]
     pub fn put(&self, key: &str, bytes: Vec<u8>, content_type: &str) -> Result<(), String> {
+        if !Self::is_valid_cache_key(key) {
+            return Err("Invalid cache key format (must be 64-char lowercase hex SHA-256)".into());
+        }
         if bytes.len() > MAX_SINGLE_IMAGE_BYTES {
             return Err("Image exceeds 12 MiB safety limit".into());
         }

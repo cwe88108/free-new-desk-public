@@ -2,15 +2,19 @@ use crate::cache_protocol::ImageCacheProtocol;
 use crate::db::{now_iso, AppDatabase};
 use crate::native_companion::NativeCompanionService;
 use crate::native_config::NativeConfigService;
+use crate::native_danmaku::NativeDanmakuService;
 use crate::native_diagnostics::{total_system_memory_gb, NativeDiagnosticsService};
 use crate::native_live_epg::NativeLiveEpgService;
 use crate::native_local_android::NativeLocalAndroidService;
 use crate::native_music::NativeMusicService;
 use crate::native_proxy::NativeProxyService;
 use crate::native_quickjs::NativeQuickJsService;
+use crate::native_subtitle::NativeSubtitleService;
 use crate::native_vod::NativeVodService;
+use lru::LruCache;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -39,9 +43,11 @@ pub struct NativeDispatcher {
     pub music: Arc<NativeMusicService>,
     pub quickjs: Arc<NativeQuickJsService>,
     pub diagnostics: Arc<NativeDiagnosticsService>,
+    pub subtitle: Arc<NativeSubtitleService>,
+    pub danmaku: Arc<NativeDanmakuService>,
     user_data_dir: PathBuf,
     search_generation: Arc<AtomicU64>,
-    search_cache: Arc<Mutex<HashMap<String, CachedSearchEntry>>>,
+    search_cache: Arc<Mutex<LruCache<String, CachedSearchEntry>>>,
 }
 
 fn is_config_center_source(source: &Value) -> bool {
@@ -180,6 +186,11 @@ impl NativeDispatcher {
             Arc::clone(&music),
             user_data_dir.clone(),
         ));
+        let subtitle = Arc::new(NativeSubtitleService::new(
+            Arc::clone(&db),
+            user_data_dir.clone(),
+        ));
+        let danmaku = Arc::new(NativeDanmakuService::new(user_data_dir.clone()));
         Self {
             db,
             images,
@@ -193,13 +204,13 @@ impl NativeDispatcher {
             music,
             quickjs,
             diagnostics,
+            subtitle,
+            danmaku,
             user_data_dir,
             search_generation: Arc::new(AtomicU64::new(0)),
-            search_cache: Arc::new(Mutex::new(HashMap::new())),
+            search_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(64).expect("lru cap")))),
         }
     }
-
-    async fn sync_sidecar_if_running(&self) {}
 
     #[cfg(test)]
     pub fn is_native_method(method: &str) -> bool {
@@ -310,6 +321,18 @@ impl NativeDispatcher {
                 | "diagnostics:selfTestItem"
                 | "diagnostics:export"
                 | "diagnostics:recordPerformance"
+                | "subtitle:searchOnline"
+                | "subtitle:downloadAndBind"
+                | "subtitle:bindLocal"
+                | "subtitle:getBinding"
+                | "subtitle:clearBinding"
+                | "skipMemory:get"
+                | "skipMemory:save"
+                | "skipMemory:clear"
+                | "danmaku:search"
+                | "danmaku:renderAss"
+                | "danmaku:importFile"
+                | "danmaku:importUrl"
         )
     }
 
@@ -324,32 +347,23 @@ impl NativeDispatcher {
                 let text = params.get("text").and_then(Value::as_str).unwrap_or("");
                 let res = self.config.import_text(text, None).await?;
                 self.search_cache.lock().await.clear();
-                self.sync_sidecar_if_running().await;
                 Ok(res)
             }
             "config:importFile" => {
                 let fp = params.get("filePath").and_then(Value::as_str).unwrap_or("");
                 let res = self.config.import_file(fp).await?;
                 self.search_cache.lock().await.clear();
-                self.sync_sidecar_if_running().await;
                 Ok(res)
             }
-            "live:importUrl" => {
-                let res = self.config.import_live_url(&params).await?;
-                self.sync_sidecar_if_running().await;
-                Ok(res)
-            }
+            "live:importUrl" => self.config.import_live_url(&params).await,
             "live:importFile" => {
                 let fp = params.get("filePath").and_then(Value::as_str).unwrap_or("");
-                let res = self.config.import_live_file(fp).await?;
-                self.sync_sidecar_if_running().await;
-                Ok(res)
+                self.config.import_live_file(fp).await
             }
             "source:removeImportGroup" => {
                 let gid = params.get("importGroupId").and_then(Value::as_str).unwrap_or("");
                 let res = self.config.remove_import_group(gid).await?;
                 self.search_cache.lock().await.clear();
-                self.sync_sidecar_if_running().await;
                 Ok(res)
             }
             "source:checkImportGroup" => {
@@ -380,14 +394,12 @@ impl NativeDispatcher {
             "source:save" => {
                 let saved = self.db.save_source(&params).map_err(|e| e.to_string())?;
                 self.search_cache.lock().await.clear();
-                self.sync_sidecar_if_running().await;
                 Ok(saved)
             }
             "source:remove" => {
                 let id = params.get("sourceId").and_then(Value::as_str).unwrap_or("");
                 let removed = self.db.remove_source(id).map_err(|e| e.to_string())?;
                 self.search_cache.lock().await.clear();
-                self.sync_sidecar_if_running().await;
                 Ok(Value::Bool(removed))
             }
             "source:setEnabledBulk" => {
@@ -410,7 +422,6 @@ impl NativeDispatcher {
                     let _ = self.db.clear_stale_companion_health();
                 }
                 self.search_cache.lock().await.clear();
-                self.sync_sidecar_if_running().await;
                 Ok(out)
             }
 
@@ -421,8 +432,8 @@ impl NativeDispatcher {
                 serde_json::to_value(rows).map_err(|e| e.to_string())
             }
             "history:add" => {
-                self.db.add_history(&params).map_err(|e| e.to_string())?;
-                Ok(Value::Bool(true))
+                let id = self.db.add_history(&params).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id, "ok": true }))
             }
             "history:updateProgress" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or("");
@@ -529,7 +540,6 @@ impl NativeDispatcher {
             "companion:save" => {
                 let res = self.companion.save(&params).await?;
                 self.search_cache.lock().await.clear();
-                self.sync_sidecar_if_running().await;
                 Ok(res)
             }
             "companion:apkInfo" => Ok(self.companion.apk_info()),
@@ -694,8 +704,8 @@ impl NativeDispatcher {
             "music:addNetworkSource" => self.music.add_network_source(&params).await,
             "music:updateCredentials" => self.music.update_credentials(&params).await,
             "music:getCredentialCipher" => {
-                let sid = params.get("sourceId").and_then(Value::as_str).unwrap_or("");
-                self.music.get_credential_cipher(sid)
+                // Credentials are decrypted exclusively inside the Rust host; never expose DPAPI cipher to WebView.
+                Ok(Value::String(String::new()))
             }
             "music:resolveSmbConflict" => {
                 let root = params.get("root").and_then(Value::as_str).unwrap_or("");
@@ -757,7 +767,7 @@ impl NativeDispatcher {
             "music:capabilities" => Ok(json!({
                 "local": { "supported": true },
                 "webdav": { "supported": true },
-                "smb": { "supported": true },
+                "smb": { "supported": self.music.is_smb_helper_available() },
                 "onlineLyrics": { "supported": true },
                 "onlineArtwork": { "supported": true },
                 "cue": { "supported": true },
@@ -767,6 +777,14 @@ impl NativeDispatcher {
             // ─── Native Cache & Update Check (Zero Node) ─────────────────────────
             "cache:stats" => {
                 let cache_root = self.user_data_dir.join("cache");
+                let max_bytes = self
+                    .db
+                    .get_setting("cache.maxBytes")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|n| *n >= 64 * 1024 * 1024 && *n <= 32 * 1024 * 1024 * 1024)
+                    .unwrap_or(512u64 * 1024 * 1024);
                 let out = tokio::task::spawn_blocking(move || {
                     let mut total_bytes = 0u64;
                     let mut total_files = 0u64;
@@ -789,7 +807,7 @@ impl NativeDispatcher {
                     json!({
                         "bytes": total_bytes,
                         "files": total_files,
-                        "maxBytes": 512u64 * 1024 * 1024,
+                        "maxBytes": max_bytes,
                         "namespaces": namespaces
                     })
                 })
@@ -851,7 +869,87 @@ impl NativeDispatcher {
             }
             "diagnostics:recordPerformance" => Ok(Value::Bool(self.diagnostics.record_performance(&params).await)),
 
-            // ─── Zero-Node Route B: All 91 RPCs are handled natively in Rust ─────
+            // ─── Subtitle Search / Local Binding & Skip Memory (P0) ──────────────
+            "subtitle:searchOnline" => {
+                let title = params.get("title").and_then(Value::as_str).unwrap_or("");
+                let episode = params.get("episodeName").and_then(Value::as_str).unwrap_or("");
+                self.subtitle.search_online(title, episode).await
+            }
+            "subtitle:downloadAndBind" => {
+                let cand = params.get("candidate").cloned().unwrap_or(Value::Null);
+                let key = params.get("bindingKey").and_then(Value::as_str).unwrap_or("");
+                self.subtitle.download_and_bind(&cand, key).await
+            }
+            "subtitle:bindLocal" => {
+                let fp = params.get("filePath").and_then(Value::as_str).unwrap_or("");
+                let key = params.get("bindingKey").and_then(Value::as_str).unwrap_or("");
+                self.subtitle.bind_local_file(fp, key).await
+            }
+            "subtitle:getBinding" => {
+                let key = params.get("bindingKey").and_then(Value::as_str).unwrap_or("");
+                self.subtitle.get_binding(key)
+            }
+            "subtitle:clearBinding" => {
+                let key = params.get("bindingKey").and_then(Value::as_str).unwrap_or("");
+                self.subtitle.clear_binding(key)
+            }
+            "skipMemory:get" => {
+                let title = params.get("title").and_then(Value::as_str).unwrap_or("");
+                self.db
+                    .get_skip_memory(title)
+                    .map(|opt| opt.unwrap_or(Value::Null))
+                    .map_err(|e| e.to_string())
+            }
+            "skipMemory:save" => {
+                let title = params.get("title").and_then(Value::as_str).unwrap_or("");
+                let intro_ms = params.get("introMs").and_then(Value::as_i64).unwrap_or(0);
+                let outro_ms = params.get("outroMs").and_then(Value::as_i64).unwrap_or(0);
+                let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                self.db
+                    .save_skip_memory(title, intro_ms, outro_ms, enabled)
+                    .map_err(|e| e.to_string())
+            }
+            "skipMemory:clear" => {
+                let title = params.get("title").and_then(Value::as_str).unwrap_or("");
+                self.db
+                    .clear_skip_memory(title)
+                    .map(Value::Bool)
+                    .map_err(|e| e.to_string())
+            }
+
+            // ─── Native libass Danmaku Engine (P1) ───────────────────────────────
+            "danmaku:search" => {
+                let title = params.get("title").and_then(Value::as_str).unwrap_or("");
+                let episode = params.get("episodeName").and_then(Value::as_str).unwrap_or("");
+                let duration_ms = params.get("durationMs").and_then(Value::as_i64).unwrap_or(0);
+                let embedded_url = params.get("embeddedUrl").and_then(Value::as_str).unwrap_or("");
+                let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+                self.danmaku
+                    .search(title, episode, duration_ms, embedded_url, force)
+                    .await
+            }
+            "danmaku:renderAss" => {
+                let key = params.get("key").and_then(Value::as_str).unwrap_or("");
+                let area = params.get("area").and_then(Value::as_str).unwrap_or("TOP_QUARTER");
+                let alpha = params.get("alphaPercent").and_then(Value::as_i64).unwrap_or(75);
+                let font_size = params.get("fontSize").and_then(Value::as_i64).unwrap_or(36);
+                let speed = params.get("speedPercent").and_then(Value::as_i64).unwrap_or(100);
+                let filter_special = params.get("filterSpecial").and_then(Value::as_bool).unwrap_or(false);
+                let offset_ms = params.get("offsetMs").and_then(Value::as_i64).unwrap_or(0);
+                self.danmaku
+                    .render_ass(key, area, alpha, font_size, speed, filter_special, offset_ms)
+                    .await
+            }
+            "danmaku:importFile" => {
+                let fp = params.get("filePath").and_then(Value::as_str).unwrap_or("");
+                self.danmaku.import_file(fp).await
+            }
+            "danmaku:importUrl" => {
+                let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                self.danmaku.import_url(url).await
+            }
+
+            // ─── Zero-Node Route B: All RPCs are handled natively in Rust ────────
             _ => Err(format!("Unsupported RPC method: {method}")),
         }
     }
@@ -937,7 +1035,7 @@ impl NativeDispatcher {
             keyword.to_lowercase()
         );
         {
-            let cache = self.search_cache.lock().await;
+            let mut cache = self.search_cache.lock().await;
             if let Some(entry) = cache.get(&cache_key) {
                 if entry.expires_at > Instant::now() {
                     return Ok(entry.outcomes.clone());
@@ -955,10 +1053,7 @@ impl NativeDispatcher {
             }
         }
 
-        let approval_dir = self.user_data_dir.join("source-engine").join("executable-approvals");
-        let has_approvals = std::fs::read_dir(&approval_dir)
-            .map(|mut it| it.next().is_some())
-            .unwrap_or(false);
+        let has_approvals = self.quickjs.has_any_approvals().await;
         let companion_active = self.companion.is_active();
 
         let rank_of = |s: &Value| -> i32 {
@@ -1054,13 +1149,14 @@ impl NativeDispatcher {
         let deadline = Instant::now() + total_budget;
         let concurrency = Arc::new(Semaphore::new(if has_companion { 6 } else { 8 }));
 
-        let mut tasks = Vec::with_capacity(candidates.len());
+        let mut join_set = tokio::task::JoinSet::new();
+        let total_candidates = candidates.len();
         for (idx, source) in candidates.drain(..).enumerate() {
             let sem = Arc::clone(&concurrency);
             let vod = Arc::clone(&self.vod);
             let gen_ref = Arc::clone(&self.search_generation);
             let kw = keyword.clone();
-            tasks.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let sid = source.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                 let sname = source.get("name").and_then(Value::as_str).unwrap_or(&sid).to_string();
                 let _permit = match sem.acquire_owned().await {
@@ -1101,11 +1197,23 @@ impl NativeDispatcher {
                 }
                 let outcome = match res {
                     Ok(Ok(val)) => {
-                        let items = val
+                        let raw_items = val
                             .get("items")
                             .and_then(Value::as_array)
                             .cloned()
                             .unwrap_or_default();
+                        let mut seen_ids = HashSet::with_capacity(raw_items.len());
+                        let mut items = Vec::with_capacity(raw_items.len());
+                        for item in raw_items {
+                            let id_key = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| item.get("name").and_then(Value::as_str).unwrap_or("").to_string());
+                            if id_key.is_empty() || seen_ids.insert(id_key) {
+                                items.push(item);
+                            }
+                        }
                         let status = if items.is_empty() { "empty" } else { "success" };
                         json!({
                             "sourceId": sid,
@@ -1134,13 +1242,20 @@ impl NativeDispatcher {
                     }),
                 };
                 (idx, outcome)
-            }));
+            });
         }
 
-        let mut indexed = Vec::with_capacity(tasks.len());
-        for t in tasks {
-            if let Ok(pair) = t.await {
-                indexed.push(pair);
+        let mut indexed = Vec::with_capacity(total_candidates);
+        loop {
+            if self.search_generation.load(Ordering::SeqCst) != my_gen {
+                join_set.abort_all();
+                break;
+            }
+            match tokio::time::timeout(Duration::from_millis(120), join_set.join_next()).await {
+                Ok(Some(Ok(pair))) => indexed.push(pair),
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => continue,
             }
         }
         indexed.sort_by_key(|(idx, _)| *idx);
@@ -1149,10 +1264,7 @@ impl NativeDispatcher {
 
         if self.search_generation.load(Ordering::SeqCst) == my_gen {
             let mut cache = self.search_cache.lock().await;
-            if cache.len() >= 32 {
-                cache.clear();
-            }
-            cache.insert(
+            cache.put(
                 cache_key,
                 CachedSearchEntry {
                     expires_at: Instant::now() + Duration::from_secs(30),

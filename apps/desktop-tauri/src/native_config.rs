@@ -74,7 +74,7 @@ fn decrypt_hex_aes(data_hex: &str, key: &str, cbc_iv: Option<&str>) -> Option<St
 
 fn decode_hex_dollar_cbc(value: &str) -> Option<String> {
     let hex = value.trim().to_ascii_lowercase();
-    if !hex.starts_with("2423") || hex.len() % 2 != 0 {
+    if !hex.is_ascii() || !hex.starts_with("2423") || hex.len() % 2 != 0 {
         return None;
     }
     let delim = hex.find("2324")?;
@@ -126,7 +126,7 @@ pub fn unshell_tvbox(raw: &str, depth: usize, config_key: Option<&str>) -> Resul
             }
         }
     }
-    if t.len() >= 4 && t[..4].eq_ignore_ascii_case("2423") {
+    if t.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"2423")) {
         if let Some(decoded) = decode_hex_dollar_cbc(t) {
             return Ok((decoded, "hex-dollar-cbc-v1".into()));
         }
@@ -569,6 +569,7 @@ impl NativeConfigService {
     }
 
     async fn fetch_remote_config_text(&self, url: &str) -> Result<(String, String), String> {
+        crate::ssrf_proxy::validate_outbound_url(url, true, None)?;
         let uas = ["okhttp/3.15", BROWSER_UA];
         let mut last_err = String::from("无法获取远程配置");
         let mut last_resp: Option<(String, String)> = None;
@@ -588,10 +589,9 @@ impl NativeConfigService {
                         continue;
                     }
                     let final_url = resp.url().to_string();
-                    let bytes = resp.bytes().await.map_err(|e| format!("读取配置失败: {e}"))?;
-                    if bytes.len() > MAX_CONFIG_BYTES {
-                        return Err("[SRC_CONFIG_FORMAT_INVALID] TVBox 配置超过 8 MB 安全限制".into());
-                    }
+                    let bytes = crate::ssrf_proxy::read_response_capped(resp, MAX_CONFIG_BYTES)
+                        .await
+                        .map_err(|_| "[SRC_CONFIG_FORMAT_INVALID] TVBox 配置超过 8 MB 安全限制".to_string())?;
                     let text = String::from_utf8_lossy(&bytes).into_owned();
                     let head = text.trim_start().chars().take(32).collect::<String>().to_ascii_lowercase();
                     let looks_html = head.starts_with("<!doctype") || head.starts_with("<html") || head.starts_with("<head") || head.starts_with("<body");
@@ -750,9 +750,9 @@ impl NativeConfigService {
                 o.insert("sourceLabel".into(), Value::String(source_label.clone()));
                 o.insert("importedAt".into(), Value::String(imported_at.clone()));
             }
-            self.db.save_source(&s).map_err(|e| e.to_string())?;
             sources.push(s);
         }
+        self.db.save_sources_bulk(&sources).map_err(|e| e.to_string())?;
         let mut live_sources = Vec::with_capacity(raw_lives.len());
         for mut l in raw_lives {
             if let Some(o) = l.as_object_mut() {
@@ -787,6 +787,12 @@ impl NativeConfigService {
 
     pub async fn import_file(&self, file_path: &str) -> Result<Value, String> {
         let p = std::path::Path::new(file_path);
+        let meta = tokio::fs::metadata(p)
+            .await
+            .map_err(|e| format!("读取配置文件失败: {e}"))?;
+        if meta.len() > MAX_CONFIG_BYTES as u64 {
+            return Err("[SRC_CONFIG_FORMAT_INVALID] 配置文件超过 8 MB 安全限制".into());
+        }
         let content = tokio::fs::read_to_string(p)
             .await
             .map_err(|e| format!("读取配置文件失败: {e}"))?;
@@ -845,6 +851,12 @@ impl NativeConfigService {
 
     pub async fn import_live_file(&self, file_path: &str) -> Result<Value, String> {
         let p = std::path::Path::new(file_path);
+        let meta = tokio::fs::metadata(p)
+            .await
+            .map_err(|e| format!("读取直播文件失败: {e}"))?;
+        if meta.len() > 16 * 1024 * 1024 {
+            return Err("直播播放列表文件超过 16 MB 安全限制".into());
+        }
         let content = tokio::fs::read_to_string(p)
             .await
             .map_err(|e| format!("读取直播文件失败: {e}"))?;
@@ -1105,5 +1117,14 @@ mod tests {
         let h_routes = extract_multi_repo_routes(&house, None);
         assert_eq!(h_routes.len(), 1);
         assert_eq!(h_routes[0].0, "A仓");
+    }
+
+    #[test]
+    fn test_unshell_tvbox_handles_multibyte_utf8_without_panic() {
+        // Contains multibyte Chinese chars across byte offsets 0..64 where naive byte slicing panicked
+        let sample = "中文说明前缀测试**{\"sites\":[{\"key\":\"demo\",\"name\":\"测试源\",\"type\":1,\"api\":\"https://example.com/api\"}]}";
+        let _ = unshell_tvbox(sample, 0, None);
+        let short_utf8 = "你好世界测试配置";
+        let _ = unshell_tvbox(short_utf8, 0, None);
     }
 }

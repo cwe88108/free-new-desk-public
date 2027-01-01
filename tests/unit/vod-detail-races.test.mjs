@@ -15,7 +15,7 @@ async function view(name,requests={},favorites=async()=>false){
   const nodes=source.statements.filter(node=>ts.isFunctionDeclaration(node)&&wanted.has(node.name?.text));
   assert.equal(nodes.length,wanted.size);
   const saved=[],routes=[],calls=[],state={};
-  for(const [key,value]of Object.entries({selectedSource:null,categories:[],sourceId:'A',detail:null,favorite:false,error:'',detailSource:'',detailSourceName:'',groups:[{sourceId:'A',sourceName:'A'},{sourceId:'B',sourceName:'B'}],selectedFlag:'',episodePage:1,categoryId:'',manualCategoryId:'',categoryPage:1,pageInput:1,categoryHasMore:false,totalPages:1,totalItems:null,filterValues:{},mode:'home',loading:false,homeMeta:null,items:[],showFilters:false,sortMode:'default'}))state[key]={value};
+  for(const [key,value]of Object.entries({selectedSource:null,categories:[],sourceId:'A',detail:null,favorite:false,error:'',detailSource:'',detailSourceName:'',groups:[{sourceId:'A',sourceName:'A'},{sourceId:'B',sourceName:'B'}],selectedFlag:'',episodePage:1,categoryId:'',manualCategoryId:'',categoryPage:1,pageInput:1,categoryHasMore:false,totalPages:1,hasKnownTotalPages:false,totalItems:null,filterValues:{},mode:'home',loading:false,loadingMore:false,homeMeta:null,items:[],showFilters:false,sortMode:'default'}))state[key]={value};
   const context={...state,console,cmsCategoryCandidates,toast:{info:()=>{}},isVodFavorite:favorites,saveSession:value=>saved.push(value),readSession:()=>({}),localStorage:{setItem:()=>{}},router:{replace:value=>{routes.push(value);return Promise.resolve();}},window:{desktop:{source:{
     detail:(source,ids)=>{calls.push({kind:'detail',source,ids});return requests.detail(source,ids[0]);},
     home:source=>{calls.push({kind:'home',source});return requests.home(source);},

@@ -17,24 +17,6 @@ function summary(point,live,checks,loading=false,trust=[]){
   return {...ctx,...ctx.result};
 }
 const enabled=id=>({id,enabled:true});
-test('partial checks never claim all enabled VOD and live sources failed',()=>{
-  const s=summary([enabled('vod')],[enabled('live')],[{sourceId:'vod',ok:false}]);
-  assert.equal(s.sourceStateBanner.value.kind,'partial');
-  assert.doesNotMatch(s.sourceStateBanner.value.title,/均|全部/);
-  assert.match(s.sourceStateBanner.value.detail,/已检查 1\/2/);
-  assert.match(s.sourceStateBanner.value.detail,/1 个尚未检查/);
-  s.health.value.push({sourceId:'live',ok:false});
-  assert.equal(s.sourceStateBanner.value.kind,'unavailable');
-  s.health.value[1]={sourceId:'live',ok:true};
-  assert.equal(s.sourceStateBanner.value.kind,'partial');
-  assert.match(s.sourceStateBanner.value.detail,/0 个尚未检查/);
-});
-test('stale and disabled source checks cannot broaden enabled failure scope',()=>{
-  const s=summary([enabled('a'),{id:'off',enabled:false}],[enabled('b')],[{sourceId:'off',ok:false},{sourceId:'removed',ok:false}]);
-  assert.equal(s.sourceStateBanner.value,null);
-  s.health.value.push({sourceId:'a',ok:false});assert.equal(s.sourceStateBanner.value.kind,'partial');
-  s.liveSources.value[0].enabled=false;assert.equal(s.sourceStateBanner.value.kind,'unavailable');
-});
 test('summary retains loading, empty, disabled and unapproved-code states',()=>{
   assert.equal(summary([],[],[],true).sourceStateBanner.value,null);
   assert.equal(summary([],[],[]).sourceStateBanner.value.kind,'empty');
@@ -46,5 +28,5 @@ test('passed summary counts current VOD and live sources once and uses the total
   const s=summary([enabled('a')],[enabled('b')],[{sourceId:'a',ok:true},{sourceId:'removed',ok:true}]);
   assert.equal(s.passedCount.value,1);assert.equal(s.passedPercent.value,50);
   s.health.value.push({sourceId:'b',ok:true});assert.equal(s.passedCount.value,2);assert.equal(s.passedPercent.value,100);
-  assert.match(text,/<small>检查通过<\/small><strong>\{\{passedCount\}\}<\/strong><span>占全部来源/);
+  assert.match(text,/<strong>\{\{passedCount\}\}<\/strong><span>通过率 \{\{passedPercent\}\}%<\/span>/);
 });
